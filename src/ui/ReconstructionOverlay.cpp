@@ -3,7 +3,9 @@
 
 #include "reconstruction/AutoReconstruct.h"
 #include "reconstruction/FontClassifier.h"
+#include "reconstruction/ListFormat.h"
 #include "reconstruction/RichText.h"
+#include "ListTextEdit.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -236,6 +238,7 @@ void ReconstructionOverlay::reset()
 
 void ReconstructionOverlay::paint(QPainter &painter, int page, const QRect &target)
 {
+    // Applied edits are shown even after leaving reconstruct mode.
     drawApplied(painter, page, target);
 
     if (!m_active)
@@ -301,6 +304,8 @@ void ReconstructionOverlay::drawPending(QPainter &painter, int page, const QRect
     }
 }
 
+// Draws one edit as it will look: the original area covered, the new text on top.
+// Returns false for a deletion, which has no text (and no frame) to draw.
 bool ReconstructionOverlay::drawEdit(QPainter &painter, PendingReconstructionEdit &pending,
                                      const QRect &target, double scale)
 {
@@ -323,6 +328,7 @@ bool ReconstructionOverlay::drawEdit(QPainter &painter, PendingReconstructionEdi
     painter.save();
     painter.translate(qRound(region.x()), qRound(top));
     document->drawContents(&painter);
+    ListFormat::paintMarkers(&painter, document);
     painter.restore();
     return true;
 }
@@ -583,6 +589,11 @@ void ReconstructionOverlay::startNewText(int page, const QRectF &rect)
     paragraph.alignment = m_newTextAlignment;
     paragraph.textColor = m_newTextStyle.color;
     paragraph.backgroundColor = QColor(Qt::white);
+    if (m_newTextListStyle != ListFormat::NoList) {
+        ListFormat::Item item;
+        item.style = m_newTextListStyle;
+        paragraph.lists = { item };
+    }
 
     m_edited = paragraph;
     m_editPage = page;
@@ -606,7 +617,7 @@ void ReconstructionOverlay::openEditor()
     m_moving = false;
     m_resizeCorner = -1;
 
-    m_editor = new QTextEdit(m_view->viewport());
+    m_editor = new ListTextEdit(m_view->viewport());
     m_editor->setFrameStyle(QFrame::NoFrame);
     m_editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_editor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -617,7 +628,11 @@ void ReconstructionOverlay::openEditor()
         .arg(m_newText ? QStringLiteral("rgba(255,255,255,215)")
                        : m_edited.backgroundColor.name()));
     m_editor->installEventFilter(this);
-    connect(m_editor, &QTextEdit::textChanged, this, [this]() { fitEditorHeight(); });
+    connect(m_editor, &QTextEdit::textChanged, this, [this]() {
+        applyListMargins();
+        fitEditorHeight();
+    });
+    connect(m_editor, &QTextEdit::cursorPositionChanged, this, [this]() { emitList(); });
     connect(m_editor, &QTextEdit::currentCharFormatChanged, this, [this]() { emitFormat(); });
 
     m_handle = new MoveHandle(m_view->viewport());
@@ -641,6 +656,7 @@ void ReconstructionOverlay::openEditor()
     m_editor->moveCursor(QTextCursor::End);
     emit editingChanged(true);
     emitFormat();
+    emitList();
     m_view->viewport()->update();
 }
 
@@ -655,6 +671,7 @@ void ReconstructionOverlay::rebuildEditorDocument(double scale)
     bool modified = false;
     if (hasText) {
         m_edited.runs = Reconstruction::runsFromDocument(old, m_editScale);
+        m_edited.lists = ListFormat::itemsOf(old);
         m_edited.text = Reconstruction::joinRuns(m_edited.runs);
         if (m_newText)
             fitNewTextMetrics(m_edited, m_newTextStyle.fontSize);
@@ -906,6 +923,7 @@ void ReconstructionOverlay::commitEdit()
     edit.page = m_editPage;
     edit.paragraph = m_edited;
     edit.paragraph.runs = Reconstruction::runsFromDocument(m_editor->document(), m_editScale);
+    edit.paragraph.lists = ListFormat::itemsOf(m_editor->document());
     edit.paragraph.text = Reconstruction::joinRuns(edit.paragraph.runs);
     if (m_newText) {
         fitNewTextMetrics(edit.paragraph, m_newTextStyle.fontSize);
@@ -1314,6 +1332,7 @@ void ReconstructionOverlay::refitLineHeight()
     all.select(QTextCursor::Document);
     all.mergeBlockFormat(blockFormat);
 
+    applyListMargins();
     layoutEditor();
 }
 
@@ -1356,6 +1375,58 @@ void ReconstructionOverlay::emitFormat()
 {
     if (m_editor)
         emit formatChanged(currentFormat());
+}
+
+void ReconstructionOverlay::emitList()
+{
+    if (!m_editor)
+        return;
+    const ListFormat::Item item = ListFormat::itemOf(m_editor->textCursor().blockFormat());
+    emit listChanged(item.style, item.level);
+}
+
+// A list paragraph is indented by an amount that depends on its font size.
+void ReconstructionOverlay::applyListMargins()
+{
+    if (!m_editor || m_editScale <= 0.0 || m_applyingLists)
+        return;
+    m_applyingLists = true;
+    QTextDocument *document = m_editor->document();
+    ListFormat::applyLists(document, ListFormat::itemsOf(document), m_editScale,
+                           m_edited.fontSize);
+    m_applyingLists = false;
+}
+
+void ReconstructionOverlay::setListStyle(int style)
+{
+    if (!m_editor || m_editScale <= 0.0)
+        return;
+    ListFormat::setStyle(m_editor->textCursor(), style, m_editScale, m_edited.fontSize);
+    fitEditorHeight();
+    emitList();
+}
+
+void ReconstructionOverlay::changeListLevel(int delta)
+{
+    if (!m_editor || m_editScale <= 0.0)
+        return;
+    ListFormat::changeLevel(m_editor->textCursor(), delta, m_editScale, m_edited.fontSize);
+    fitEditorHeight();
+    emitList();
+}
+
+// Tab, Shift+Tab, Backspace at the start of an item and Enter on an empty item work
+// on the list instead of on the text.
+bool ReconstructionOverlay::handleListKey(QKeyEvent *event)
+{
+    if (!m_editor || m_editScale <= 0.0)
+        return false;
+    if (!ListFormat::handleKey(m_editor->textCursor(), event->key(), event->modifiers(),
+                               m_editScale, m_edited.fontSize))
+        return false;
+    fitEditorHeight();
+    emitList();
+    return true;
 }
 
 bool ReconstructionOverlay::eventFilter(QObject *watched, QEvent *event)
@@ -1457,6 +1528,9 @@ bool ReconstructionOverlay::eventFilter(QObject *watched, QEvent *event)
                 cancelEdit();
                 return true;
             }
+
+            if (handleListKey(key))
+                return true;
 
             const bool control = key->modifiers() & Qt::ControlModifier;
             const bool isEnter = key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter;

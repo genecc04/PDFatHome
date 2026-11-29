@@ -5,7 +5,9 @@
 #include "SearchResultModel.h"
 #include "ReconstructionOverlay.h"
 
+#include "reconstruction/ListFormat.h"
 #include "reconstruction/RichText.h"
+#include "ListTextEdit.h"
 
 #include <QAbstractItemModel>
 #include <QApplication>
@@ -67,7 +69,12 @@ constexpr int kPageTileThreshold = 4096;
 constexpr qint64 kPageTileAreaThreshold = 8 * 1000 * 1000;
 constexpr int kPageCachePrefetchRadius = 2;
 
+// Line pitch of an added text box, as a multiple of the font size. The same value
+// is written into the PDF (see PdfEditor::richTextFor), so the editor, the preview
+// and the page render space their lines the same way.
 constexpr double kTextBoxLineHeight = 1.2;
+// Width of the frame drawn around the text editor. The editor widget is made this
+// much bigger than the box, so the text area is exactly the box that is committed.
 constexpr int kEditorBorder = 2;
 
 constexpr int kLoadingFrameSize = 64;
@@ -209,6 +216,7 @@ void applyPropertyToRun(PdfEditor::TextBoxRun &run, const PageView::TextStyle &s
     }
 }
 
+// Size in points of a run, from the property the editor stores on every run.
 double formatSizePoints(const QTextCharFormat &format, double scale)
 {
     double size = format.property(kRunSizeProperty).toDouble();
@@ -217,6 +225,7 @@ double formatSizePoints(const QTextCharFormat &format, double scale)
     return size;
 }
 
+// The biggest run in a paragraph decides how tall its lines are.
 double tallestRunPoints(const QTextBlock &block, double scale, double fallback)
 {
     double biggest = 0.0;
@@ -277,6 +286,7 @@ std::unique_ptr<QTextDocument> makeTextBoxDocument(const PdfEditor::TextBoxConte
     }
 
     applyTextBoxLineHeights(document.get(), scale, emptyStyle.sizePoints);
+    ListFormat::applyLists(document.get(), content.lists, scale, emptyStyle.sizePoints);
     document->setModified(false);
     return document;
 }
@@ -1605,6 +1615,7 @@ void PageView::drawTextAnnotationPreview(QPainter &painter, int page, const QRec
     if (newBounds.isEmpty() || content.runs.isEmpty())
         return;
 
+    // Same whole-pixel rectangle the editor occupied, so the text does not move.
     const QRectF area = textBoxViewportRect(target, newBounds);
     const std::unique_ptr<QTextDocument> document =
         makeTextBoxDocument(content, m_scale, area.width(), runForStyle(m_style));
@@ -1612,6 +1623,7 @@ void PageView::drawTextAnnotationPreview(QPainter &painter, int page, const QRec
     painter.setClipRect(area, Qt::IntersectClip);
     painter.translate(area.topLeft());
     document->drawContents(&painter);
+    ListFormat::paintMarkers(&painter, document.get());
     painter.restore();
 }
 
@@ -1674,6 +1686,8 @@ void PageView::drawPageOverlays(QPainter &painter, int page, const QRect &target
     }
 
     const bool editingAnnotation = m_editor && m_editingTextAnnotation;
+    // The page still shows the old text; hide it for as long as the box is open,
+    // otherwise it ghosts through the editor and sits a little off the typed text.
     if (editingAnnotation && m_editorPage == page) {
         drawTextAnnotationPreview(painter, page, target, dpr, m_editorOriginalBox,
                                   QRectF(), PdfEditor::TextBoxContent());
@@ -3737,6 +3751,8 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
     QRectF boxPoints((box.x() - pageRect.x()) / m_scale,
                      (box.y() - pageRect.y()) / m_scale,
                      box.width() / m_scale, box.height() / m_scale);
+    // Give a tiny drag a usable size up front, so the box on screen and the box
+    // that is committed are the same box.
     const QSizeF pageSize = m_pageSizes.at(page);
     boxPoints.setWidth(qMin(pageSize.width(),
                             qMax(boxPoints.width(), qMax(20.0, 40.0 / m_scale))));
@@ -3776,7 +3792,13 @@ void PageView::startEditor(int page, const QRectF &boxPoints,
     }
     m_editorTyping.text.clear();
 
-    m_editor = new QTextEdit(viewport());
+    if (initial.runs.isEmpty() && m_defaultListStyle != ListFormat::NoList) {
+        ListFormat::Item item;
+        item.style = m_defaultListStyle;
+        m_editorInitial.lists = { item };
+    }
+
+    m_editor = new ListTextEdit(viewport());
     m_editor->setFrameShape(QFrame::NoFrame);
     // A scrollbar would take ~16px off the wrap width and wrap the text differently
     // from the committed box; the box grows with the text instead.
@@ -3796,6 +3818,7 @@ void PageView::startEditor(int page, const QRectF &boxPoints,
         updateEditorBackground();
         emitEditorFormat();
     });
+    connect(m_editor, &QTextEdit::cursorPositionChanged, this, [this]() { emitEditorList(); });
 
     m_editorMoveHandle = new EditorMoveHandle(viewport());
     m_editorMoveHandle->installEventFilter(this);
@@ -3812,6 +3835,7 @@ void PageView::startEditor(int page, const QRectF &boxPoints,
         handle->show();
     m_editor->setFocus();
     emitEditorFormat();
+    emitEditorList();
     emit pendingChangesChanged();
 }
 
@@ -3939,6 +3963,7 @@ PdfEditor::TextBoxContent PageView::editorContent() const
         }
     }
     content.normalize();
+    content.lists = ListFormat::itemsOf(m_editor->document());
     return content;
 }
 
@@ -4053,11 +4078,14 @@ void PageView::positionEditor()
     if (!m_editor || m_editorPage < 0 || m_editorPage >= m_pageRects.size())
         return;
     const QRect box = textBoxViewportRect(pageRectInViewport(m_editorPage), m_editorBox);
+    // The frame is drawn outside the box, so the text area is exactly the box.
     m_editor->setGeometry(box.adjusted(-kEditorBorder, -kEditorBorder,
                                        kEditorBorder, kEditorBorder));
     positionEditorHandles();
 }
 
+// A text box in whole viewport pixels. The editor, the preview shown while the PDF
+// is rebuilt and the selection frame all use this one rectangle.
 QRect PageView::textBoxViewportRect(const QRect &pageRect, const QRectF &box) const
 {
     return QRect(pageRect.x() + qRound(box.x() * m_scale),
@@ -4066,6 +4094,8 @@ QRect PageView::textBoxViewportRect(const QRect &pageRect, const QRectF &box) co
                  qMax(1, qRound(box.height() * m_scale)));
 }
 
+// Text that no longer fits would be hidden behind the bottom edge while editing and
+// clipped in the PDF. Grow the box with the text so what is typed is what is kept.
 void PageView::growEditorToFitText()
 {
     if (!m_editor || m_editorRebuilding || m_editorPage < 0
@@ -4090,6 +4120,9 @@ void PageView::growEditorToFitText()
     viewport()->update();
 }
 
+// Lines of an added text box have a fixed pitch (kTextBoxLineHeight times the font
+// size of the paragraph). New paragraphs inherit the old one's height and a size
+// change makes it stale, so recompute whatever is out of date.
 void PageView::refitEditorLineHeights()
 {
     if (!m_editor || m_editorRebuilding || m_editorRefitting)
@@ -4117,20 +4150,68 @@ void PageView::refitEditorLineHeights()
             continue;
         changes.append(qMakePair(block.position(), height));
     }
-    if (changes.isEmpty())
-        return;
-
     m_editorRefitting = true;
-    QTextCursor cursor(document);
-    cursor.joinPreviousEditBlock();
-    for (const QPair<int, qreal> &change : std::as_const(changes)) {
-        cursor.setPosition(change.first);
-        QTextBlockFormat format = cursor.blockFormat();
-        format.setLineHeight(change.second, QTextBlockFormat::FixedHeight);
-        cursor.setBlockFormat(format);
+    if (!changes.isEmpty()) {
+        QTextCursor cursor(document);
+        cursor.joinPreviousEditBlock();
+        for (const QPair<int, qreal> &change : std::as_const(changes)) {
+            cursor.setPosition(change.first);
+            QTextBlockFormat format = cursor.blockFormat();
+            format.setLineHeight(change.second, QTextBlockFormat::FixedHeight);
+            cursor.setBlockFormat(format);
+        }
+        cursor.endEditBlock();
     }
-    cursor.endEditBlock();
+    // A list paragraph is indented by an amount that depends on its font size.
+    ListFormat::applyLists(document, ListFormat::itemsOf(document), scale,
+                           m_editorTyping.sizePoints);
     m_editorRefitting = false;
+}
+
+void PageView::emitEditorList()
+{
+    if (!m_editor)
+        return;
+    const ListFormat::Item item = ListFormat::itemOf(m_editor->textCursor().blockFormat());
+    emit textEditorListChanged(item.style, item.level);
+}
+
+void PageView::setEditorListStyle(int style)
+{
+    if (!m_editor)
+        return;
+    const double scale = m_editorScale > 0.0 ? m_editorScale : m_scale;
+    ListFormat::setStyle(m_editor->textCursor(), style, scale, m_editorTyping.sizePoints);
+    growEditorToFitText();
+    emitEditorList();
+    emit pendingChangesChanged();
+}
+
+void PageView::changeEditorListLevel(int delta)
+{
+    if (!m_editor)
+        return;
+    const double scale = m_editorScale > 0.0 ? m_editorScale : m_scale;
+    ListFormat::changeLevel(m_editor->textCursor(), delta, scale, m_editorTyping.sizePoints);
+    growEditorToFitText();
+    emitEditorList();
+    emit pendingChangesChanged();
+}
+
+// Tab, Shift+Tab, Backspace at the start of an item and Enter on an empty item work
+// on the list instead of on the text.
+bool PageView::handleEditorListKey(QKeyEvent *key)
+{
+    if (!m_editor)
+        return false;
+    const double scale = m_editorScale > 0.0 ? m_editorScale : m_scale;
+    if (!ListFormat::handleKey(m_editor->textCursor(), key->key(), key->modifiers(), scale,
+                               m_editorTyping.sizePoints))
+        return false;
+    growEditorToFitText();
+    emitEditorList();
+    emit pendingChangesChanged();
+    return true;
 }
 
 void PageView::positionEditorHandles()
@@ -4293,7 +4374,7 @@ void PageView::finishEditor(bool commit)
             const bool moved = box != originalBox;
             if (edited)
                 emit textAnnotationEdited(page, annotationId, originalText, content);
-            if (moved && (!edited || !content.plainText().trimmed().isEmpty()))
+            if (moved && (!edited || !content.bodyText().trimmed().isEmpty()))
                 emit textAnnotationBoundsChanged(
                     page, annotationId, edited ? content.plainText() : originalText,
                     originalBox, box, content);
@@ -4528,6 +4609,8 @@ bool PageView::eventFilter(QObject *watched, QEvent *event)
                 finishEditor(false);
                 return true;
             }
+            if (handleEditorListKey(key))
+                return true;
             if (isFormatShortcut(key)) {
                 toggleEditorFormat(key->key() == Qt::Key_B ? 0
                                    : key->key() == Qt::Key_I ? 1 : 2);

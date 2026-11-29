@@ -737,6 +737,8 @@ void MainWindow::placeText(int page, const QRectF &box,
 {
     if (!m_editor)
         return;
+    // The editor has just closed. Show the text right away; writing and re-rendering
+    // the PDF takes a while and the text would otherwise vanish in the meantime.
     m_view->preserveTextAnnotationChange(page, {}, box, content);
     EditOperationGuard operation(this);
 
@@ -755,7 +757,7 @@ void MainWindow::updateTextAnnotation(int page, int annotationId, const QString 
     if (!m_editor)
         return;
 
-    if (content.plainText().trimmed().isEmpty()) {
+    if (content.bodyText().trimmed().isEmpty()) {
         QMessageBox::warning(this, "Edit added text",
                              "Text cannot be empty. Use Delete added text to remove it.");
         m_view->editTextAnnotationInline(page, annotationId, oldText);

@@ -15,6 +15,7 @@
 
 class PageView;
 class QEvent;
+class QKeyEvent;
 class QMouseEvent;
 class QPainter;
 class QTextCharFormat;
@@ -96,11 +97,20 @@ public:
     QVector<PendingReconstructionEdit> takePending();
     void restorePending(const QVector<PendingReconstructionEdit> &edits);
 
+    // Edits that were just written into the PDF. They stay drawn, exactly as they
+    // looked while pending, until the page's fresh render arrives, so the original
+    // text never shows again in between. page < 0 clears all of them.
     void showApplied(const QVector<PendingReconstructionEdit> &edits);
     void clearApplied(int page = -1);
     bool undoLastPending();
     void discardPending();
     void flush();
+
+    // Lists in the text being typed (see ListFormat.h). The default is what a new
+    // text box starts as.
+    void setListStyle(int style);
+    void changeListLevel(int delta);
+    void setNewTextListStyle(int style) { m_newTextListStyle = style; }
 
 signals:
     void pendingChanged(int count);
@@ -108,6 +118,7 @@ signals:
     void editingChanged(bool editing);
     void formatChanged(const ReconstructionFormat &format);
     void addTextModeChanged(bool on);
+    void listChanged(int style, int level);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -143,6 +154,9 @@ private:
     void reflowForJustify();
     void removePending(int page, const QRectF &originalBounds);
     void emitFormat();
+    void emitList();
+    void applyListMargins();
+    bool handleListKey(QKeyEvent *event);
     ReconstructionFormat currentFormat() const;
 
     PageView *m_view = nullptr;
@@ -187,6 +201,8 @@ private:
     bool m_newText = false;
     Reconstruction::TextRun m_newTextStyle;
     Qt::AlignmentFlag m_newTextAlignment = Qt::AlignLeft;
+    int m_newTextListStyle = 0;
+    bool m_applyingLists = false;
     bool m_addMode = false;
     bool m_addDragging = false;
     int m_addPage = -1;

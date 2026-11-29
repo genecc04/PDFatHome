@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "reconstruction/ListFormat.h"
+
 struct fz_context;
 struct pdf_document;
 
@@ -112,6 +114,8 @@ public:
         QVector<TextBoxRun> runs;
         int alignment = 0;
 
+        QVector<ListFormat::Item> lists;
+
         static bool onlyNewlines(const QString &text)
         {
             for (const QChar ch : text) {
@@ -121,12 +125,58 @@ public:
             return true;
         }
 
-        QString plainText() const
+        int paragraphCount() const
+        {
+            int count = 1;
+            for (const TextBoxRun &run : runs)
+                count += int(run.text.count(QLatin1Char('\n')));
+            return count;
+        }
+
+        QStringList paragraphTexts() const
+        {
+            QStringList paragraphs = { QString() };
+            for (const TextBoxRun &run : runs) {
+                const QStringList parts = run.text.split(QLatin1Char('\n'));
+                for (int i = 0; i < int(parts.size()); ++i) {
+                    if (i > 0)
+                        paragraphs.append(QString());
+                    paragraphs.last() += parts.at(i);
+                }
+            }
+            return paragraphs;
+        }
+
+        QVector<ListFormat::Item> paragraphLists() const
+        {
+            QVector<ListFormat::Item> items = lists;
+            items.resize(paragraphCount());
+            return items;
+        }
+
+        // The typed text only, without bullets or numbers.
+        QString bodyText() const
         {
             QString text;
             for (const TextBoxRun &run : runs)
                 text += run.text;
             return text;
+        }
+
+        QString plainText() const
+        {
+            const QStringList paragraphs = paragraphTexts();
+            QVector<ListFormat::Item> items = lists;
+            items.resize(paragraphs.size());
+            const QStringList markers = ListFormat::computeMarkers(items);
+
+            QStringList lines;
+            for (int i = 0; i < int(paragraphs.size()); ++i) {
+                lines << (markers.at(i).isEmpty()
+                              ? paragraphs.at(i)
+                              : markers.at(i) + QStringLiteral(" ") + paragraphs.at(i));
+            }
+            return lines.join(QLatin1Char('\n'));
         }
 
         TextBoxRun leadingRun() const
@@ -169,11 +219,16 @@ public:
         void trim()
         {
             normalize();
+
+            int removedParagraphs = 0;
             while (!runs.isEmpty()) {
                 QString &text = runs.first().text;
                 int skip = 0;
-                while (skip < text.size() && text.at(skip).isSpace())
+                while (skip < text.size() && text.at(skip).isSpace()) {
+                    if (text.at(skip) == QLatin1Char('\n'))
+                        ++removedParagraphs;
                     ++skip;
+                }
                 text.remove(0, skip);
                 if (!text.isEmpty())
                     break;
@@ -187,6 +242,11 @@ public:
                     break;
                 runs.removeLast();
             }
+
+            if (removedParagraphs > 0 && !lists.isEmpty())
+                lists.remove(0, qMin(removedParagraphs, int(lists.size())));
+            if (lists.size() > paragraphCount())
+                lists.resize(paragraphCount());
         }
 
         bool sameAs(const TextBoxContent &other) const
@@ -196,6 +256,8 @@ public:
             a.normalize();
             b.normalize();
             if (a.alignment != b.alignment || a.runs.size() != b.runs.size())
+                return false;
+            if (a.paragraphLists() != b.paragraphLists())
                 return false;
             for (int i = 0; i < int(a.runs.size()); ++i) {
                 if (a.runs.at(i).text != b.runs.at(i).text

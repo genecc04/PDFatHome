@@ -16,6 +16,7 @@ add_library(PdfReconstruction STATIC
     include/reconstruction/AutoReconstruct.h
     include/reconstruction/FontClassifier.h
     include/reconstruction/RichText.h
+    include/reconstruction/ListFormat.h
 )
 
 target_compile_features(PdfReconstruction PUBLIC cxx_std_17)

@@ -5,6 +5,7 @@
 #include "PdfEditor.h"
 #include "ReconstructionOverlay.h"
 #include "SearchPane.h"
+#include "reconstruction/ListFormat.h"
 #include "ThumbnailPane.h"
 
 #include <QAction>
@@ -41,6 +42,7 @@
 #include <QToolButton>
 #include <QUrl>
 
+#include <memory>
 #include <utility>
 
 namespace
@@ -848,6 +850,52 @@ void MainWindow::setupToolsPane()
     alignRow->addStretch();
     alignGroup->actions().first()->setChecked(true);
     textForm->addRow("Align:", alignRow);
+
+    auto *listBox = new QComboBox;
+    listBox->addItem(QStringLiteral("None"), int(ListFormat::NoList));
+    const QVector<int> listStyles = ListFormat::allStyles();
+    for (int style : listStyles)
+        listBox->addItem(ListFormat::styleLabel(style), style);
+    listBox->setMaxVisibleItems(16);
+    listBox->setFocusPolicy(Qt::NoFocus);
+    listBox->setProperty("textEditorStyleControl", true);
+    listBox->setStyleSheet(dropDownStyle);
+    listBox->setToolTip(QStringLiteral(
+        "Bulleted or numbered list. Enter adds an item, Enter on an empty item ends the "
+        "list, Tab and Shift+Tab change the level."));
+    textForm->addRow("Bullet/List:", listBox);
+
+    const auto defaultList = std::make_shared<int>(int(ListFormat::NoList));
+    const auto showListState = [listBox](int style, int) {
+        const QSignalBlocker blocker(listBox);
+        const int index = listBox->findData(style);
+        listBox->setCurrentIndex(index >= 0 ? index : 0);
+    };
+    const auto applyListStyle = [this, overlay, defaultList](int style) {
+        if (overlay->isEditing()) {
+            overlay->setListStyle(style);
+        } else if (m_view->isTextEditorOpen()) {
+            m_view->setEditorListStyle(style);
+        } else {
+            *defaultList = style;
+            m_view->setDefaultListStyle(style);
+            overlay->setNewTextListStyle(style);
+        }
+    };
+
+    connect(listBox, QOverload<int>::of(&QComboBox::activated), this,
+            [listBox, applyListStyle](int index) {
+                applyListStyle(listBox->itemData(index).toInt());
+            });
+    connect(m_view, &PageView::textEditorListChanged, this, showListState);
+    connect(overlay, &ReconstructionOverlay::listChanged, this, showListState);
+    connect(m_view, &PageView::textEditorClosed, this,
+            [showListState, defaultList]() { showListState(*defaultList, 0); });
+    connect(overlay, &ReconstructionOverlay::editingChanged, this,
+            [showListState, defaultList](bool editing) {
+                if (!editing)
+                    showListState(*defaultList, 0);
+            });
 
     const auto showAlignment = [alignGroup](Qt::AlignmentFlag alignment) {
         const QList<QAction *> actions = alignGroup->actions();

@@ -60,6 +60,7 @@ add_executable(PdfApp WIN32
     resources/pdfappicon.rc
     src/pdf/SystemFonts.h
     src/pdf/SystemFonts.cpp
+    src/ui/ListTextEdit.h
 )
 
 target_include_directories(PdfApp PRIVATE

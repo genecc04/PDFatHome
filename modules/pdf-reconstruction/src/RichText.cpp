@@ -212,6 +212,8 @@ std::unique_ptr<QTextDocument> makeDocument(const TextParagraph &paragraph,
         }
     }
 
+    ListFormat::applyLists(document.get(), paragraph.lists, pixelsPerPoint, biggestPt);
+
     // Building the text counts as a modification; the caller wants "unchanged".
     document->setModified(false);
     return document;
@@ -415,6 +417,39 @@ QVector<PlacedSpan> placeSpans(const TextParagraph &paragraph, const QRectF &reg
                 }
             }
         }
+    }
+
+    // Bullets and numbers: not part of the text, so they are placed on their own, at
+    // the x the editor draws them.
+    const QVector<ListFormat::Marker> markers = ListFormat::layoutMarkers(document.get());
+    for (const ListFormat::Marker &marker : markers) {
+        FontFamily family = FontFamily(marker.format.property(kFontFamilyProperty).toInt());
+        const QString fontName = marker.format.property(kFontNameProperty).toString();
+        if (family == FontFamily::Unknown)
+            family = classifyFont(fontName).family;
+        const bool bold = marker.format.font().bold();
+        const bool italic = marker.format.font().italic();
+
+        QString systemFamily = installedFamilyFor(fontName);
+        if (isStandardFamily(systemFamily))
+            systemFamily.clear();
+
+        double sizePt = marker.format.property(kFontSizeProperty).toDouble();
+        if (sizePt <= 0.0)
+            sizePt = marker.format.font().pixelSize() / k;
+
+        PlacedSpan span;
+        span.text = marker.text;
+        span.baseFont = pdfBaseFont(family, bold, italic);
+        span.sizePoints = sizePt;
+        span.color = marker.color;
+        span.underlined = false;
+        span.bold = bold;
+        span.italic = italic;
+        span.systemFamily = systemFamily;
+        span.origin = QPointF(region.left() + marker.origin.x() / k, top + marker.origin.y() / k);
+        span.width = marker.width / k;
+        spans.append(span);
     }
 
     return spans;

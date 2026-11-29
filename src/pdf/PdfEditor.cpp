@@ -3,6 +3,8 @@
 #include "Geometry.h"
 
 #include <QByteArray>
+#include <QFont>
+#include <QFontMetricsF>
 #include <QHash>
 #include <QStringList>
 #include <QUuid>
@@ -140,9 +142,33 @@ struct RichPiece {
     QString text;
 };
 
+// Width in points of `text` set in the font of `run`. Measured at a large size so it
+// scales linearly; the standard PDF fonts have the same advances as Arial, Times New
+// Roman and Courier New.
+double advancePoints(const TextBoxRun &run, const QString &text)
+{
+    QFont font;
+    font.setFamily(run.family);
+    if (run.family == QLatin1String("Times"))
+        font.setStyleHint(QFont::Serif);
+    else if (run.family == QLatin1String("Courier"))
+        font.setStyleHint(QFont::TypeWriter);
+    else
+        font.setStyleHint(QFont::SansSerif);
+    font.setPixelSize(1000);
+    font.setBold(run.bold);
+    font.setItalic(run.italic);
+    return QFontMetricsF(font).horizontalAdvance(text) * run.sizePoints / 1000.0;
+}
+
 QByteArray richTextFor(const TextBoxContent &content)
 {
     const QString align = cssAlignmentFor(content.alignment);
+
+    // Pin everything that would otherwise come from the renderer's default style
+    // sheet (paragraph margins, padding, line height). The editor and the preview in
+    // PageView lay text out with exactly these numbers (kTextBoxLineHeight = 1.2).
+    const QString fixedLayout = QStringLiteral("margin:0;padding:0;line-height:1.2;");
 
     QVector<QVector<RichPiece>> paragraphs(1);
     for (const TextBoxRun &run : content.runs) {
@@ -155,22 +181,55 @@ QByteArray richTextFor(const TextBoxContent &content)
         }
     }
 
-    const QString fixedLayout = QStringLiteral("margin:0;padding:0;line-height:1.2;");
+    QVector<ListFormat::Item> items = content.lists;
+    items.resize(paragraphs.size());
+    const QStringList markers = ListFormat::computeMarkers(items);
 
     QString html = QStringLiteral("<?xml version=\"1.0\"?>"
                                   "<body xmlns=\"http://www.w3.org/1999/xhtml\" "
                                   "style=\"%1%2;text-align:%3\">")
                        .arg(fixedLayout, cssForRun(content.leadingRun()), align);
-    for (const QVector<RichPiece> &paragraph : std::as_const(paragraphs)) {
+    for (int index = 0; index < int(paragraphs.size()); ++index) {
+        const QVector<RichPiece> &paragraph = paragraphs.at(index);
+
         // The paragraph's own size sets its line height; the biggest run wins.
         double tallest = 0.0;
         for (const RichPiece &piece : paragraph)
             tallest = qMax(tallest, piece.run.sizePoints);
         if (tallest <= 0.0)
             tallest = content.leadingRun().sizePoints;
-        html += QStringLiteral("<p style=\"") + fixedLayout
-                + QStringLiteral("font-size:") + QString::number(tallest, 'f', 1)
-                + QStringLiteral("pt;text-align:") + align + QStringLiteral("\">");
+
+        // A list item: the bullet or number is written as the first word of the
+        // paragraph, hung out to the left of the text. The paragraph is indented
+        // by the amount the editor indents it, and its first line starts back by
+        // the width of "marker + space", so the marker ends one space before the
+        // text, exactly where the editor draws it. Wrapped lines hang under the text.
+        QString listAttributes;
+        QString listStyle;
+        QString markerHtml;
+        if (!markers.at(index).isEmpty()) {
+            TextBoxRun markerRun = paragraph.isEmpty() ? content.leadingRun()
+                                                       : paragraph.first().run;
+            markerRun.underline = false;
+            const QString marker = markers.at(index) + QStringLiteral(" ");
+            const double margin = ListFormat::leftMarginPoints(items.at(index), tallest);
+            const double hang = advancePoints(markerRun, marker);
+
+            listAttributes = QStringLiteral(" data-ls=\"%1\" data-lv=\"%2\"")
+                                 .arg(items.at(index).style)
+                                 .arg(items.at(index).level);
+            listStyle = QStringLiteral("margin-left:%1pt;text-indent:-%2pt;")
+                            .arg(margin, 0, 'f', 2)
+                            .arg(hang, 0, 'f', 2);
+            markerHtml = QStringLiteral("<span data-m=\"1\" style=\"") + cssForRun(markerRun)
+                         + QStringLiteral("\">") + marker.toHtmlEscaped()
+                         + QStringLiteral("</span>");
+        }
+
+        html += QStringLiteral("<p") + listAttributes + QStringLiteral(" style=\"")
+                + fixedLayout + listStyle + QStringLiteral("font-size:")
+                + QString::number(tallest, 'f', 1) + QStringLiteral("pt;text-align:") + align
+                + QStringLiteral("\">") + markerHtml;
         if (paragraph.isEmpty())
             html += QStringLiteral("<br/>");
         for (const RichPiece &piece : paragraph) {
@@ -184,6 +243,10 @@ QByteArray richTextFor(const TextBoxContent &content)
     return html.toUtf8();
 }
 
+// Every added text box carries its rich text (RC). That way all of them are drawn
+// by the same layout code with the pinned margins and line height from
+// richTextFor(); plain text no longer takes a different path with its own padding
+// and line spacing, which is what made it move when it was committed.
 bool needsRichText(const TextBoxContent &, const TextBoxRun &)
 {
     return true;
@@ -230,23 +293,34 @@ void applyCssToRun(const QString &css, TextBoxRun *run)
     }
 }
 
-bool parseRichText(const QString &xml, const TextBoxRun &base, QVector<TextBoxRun> *runs)
+// Reads rich text back. The bullet or number of a list paragraph is written into
+// the text as a span marked data-m; it is skipped here, because it is worked out
+// again from the list style and level kept on the paragraph (data-ls, data-lv).
+bool parseRichText(const QString &xml, const TextBoxRun &base, QVector<TextBoxRun> *runs,
+                   QVector<ListFormat::Item> *lists)
 {
     QXmlStreamReader reader(xml);
     TextBoxRun current = base;
     current.text.clear();
     QVector<TextBoxRun> stack;
+    QVector<bool> markerStack;
     QVector<TextBoxRun> parsed;
+    QVector<ListFormat::Item> parsedLists;
     int paragraphDepth = 0;
     int paragraphCount = 0;
+    int markerDepth = 0;
 
     while (!reader.atEnd()) {
         reader.readNext();
         if (reader.isStartElement()) {
             const QString tag = reader.name().toString().toLower();
+            const QXmlStreamAttributes attributes = reader.attributes();
             stack.append(current);
-            applyCssToRun(reader.attributes().value(QLatin1String("style")).toString(),
-                          &current);
+            const bool isMarker = attributes.hasAttribute(QLatin1String("data-m"));
+            markerStack.append(isMarker);
+            if (isMarker)
+                ++markerDepth;
+            applyCssToRun(attributes.value(QLatin1String("style")).toString(), &current);
             if (tag == QLatin1String("b") || tag == QLatin1String("strong"))
                 current.bold = true;
             else if (tag == QLatin1String("i") || tag == QLatin1String("em"))
@@ -260,13 +334,23 @@ bool parseRichText(const QString &xml, const TextBoxRun &base, QVector<TextBoxRu
                     parsed.append(newline);
                 }
                 ++paragraphDepth;
+
+                ListFormat::Item item;
+                item.style = attributes.value(QLatin1String("data-ls")).toString().toInt();
+                item.level = item.isList()
+                                 ? qBound(0, attributes.value(QLatin1String("data-lv")).toString().toInt(),
+                                          ListFormat::kMaxLevel)
+                                 : 0;
+                parsedLists.append(item);
             }
         } else if (reader.isEndElement()) {
             if (reader.name().toString().toLower() == QLatin1String("p") && paragraphDepth > 0)
                 --paragraphDepth;
+            if (!markerStack.isEmpty() && markerStack.takeLast())
+                --markerDepth;
             if (!stack.isEmpty())
                 current = stack.takeLast();
-        } else if (reader.isCharacters() && paragraphDepth > 0) {
+        } else if (reader.isCharacters() && paragraphDepth > 0 && markerDepth == 0) {
             TextBoxRun run = current;
             run.text = reader.text().toString();
             if (!run.text.isEmpty())
@@ -277,6 +361,8 @@ bool parseRichText(const QString &xml, const TextBoxRun &base, QVector<TextBoxRu
     if (reader.hasError() || parsed.isEmpty())
         return false;
     *runs = parsed;
+    if (lists)
+        *lists = parsedLists;
     return true;
 }
 
@@ -1438,6 +1524,7 @@ bool PdfEditor::addTextBox(int pageIndex, const QRectF &box, const TextBoxConten
         pdf_dict_puts_drop(m_ctx, pdf_annot_obj(m_ctx, annot), "NM",
                            pdf_new_text_string(m_ctx, annotationName.constData()));
         pdf_set_annot_rect(m_ctx, annot, rect);
+        // No border: its width would otherwise inset the text from the box.
         pdf_set_annot_border(m_ctx, annot, 0.0f);
         pdf_set_annot_default_appearance(m_ctx, annot, cFont, fontSize, 3, color);
         pdf_set_annot_contents(m_ctx, annot, cText);
@@ -1588,11 +1675,15 @@ bool PdfEditor::textAnnotationAt(int pageIndex, const QPointF &point,
     result.alignment = alignment >= 1 && alignment <= 3 ? alignment : 0;
 
     QVector<TextBoxRun> runs;
-    if (!richString.isEmpty() && parseRichText(richString, base, &runs)) {
+    QVector<ListFormat::Item> lists;
+    if (!richString.isEmpty() && parseRichText(richString, base, &runs, &lists)) {
         result.runs = runs;
+        result.lists = lists;
         result.normalize();
-        if (result.plainText() != contentsText)
+        if (result.plainText() != contentsText) {
             result.runs.clear();
+            result.lists.clear();
+        }
     }
     if (result.runs.isEmpty()) {
         base.underline = richString.contains(QLatin1String("underline"));
@@ -1630,7 +1721,7 @@ bool PdfEditor::updateTextAnnotation(int pageIndex, int annotationId,
         return false;
     }
     const QString newText = content.plainText();
-    if (newText.trimmed().isEmpty()) {
+    if (content.bodyText().trimmed().isEmpty()) {
         m_error = "Text cannot be empty.";
         return false;
     }

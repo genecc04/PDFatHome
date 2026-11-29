@@ -9,6 +9,8 @@
 #include <QSizeF>
 #include <QVector>
 
+#include "ListFormat.h"
+
 namespace Reconstruction {
 
 // Every `bounds` rectangle is in PDF page points (1/72 inch), origin top-left, y down, independent of the resolution the page was rasterized at.
@@ -80,6 +82,11 @@ struct TextParagraph
     double leftIndent = 0.0;  // where lines after the first one start
     float fontSize = 0.0f;    // average word size, points (0 = unknown)
     bool edited = false;
+
+    // List formatting of each block of `runs` (a '\n' starts the next block), made
+    // with the editor. Empty = no lists. The bullets and numbers themselves are not
+    // in the text; see ListFormat.h.
+    QVector<ListFormat::Item> lists;
 
     QString fontName;         // dominant font; text-layer pages only
     bool bold = false;

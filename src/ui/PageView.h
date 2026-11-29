@@ -129,6 +129,13 @@ public:
     void setFormFields(int page, const QVector<FormField> &fields);
     void clearFormFieldOverlays();
     bool hasPendingChanges() const;
+
+    // Lists in the text being typed. The editor draws and numbers them; the style and
+    // level of the paragraph under the cursor are reported by textEditorListChanged.
+    // The default is what a new text box starts as.
+    void setDefaultListStyle(int style) { m_defaultListStyle = style; }
+    void setEditorListStyle(int style);
+    void changeEditorListLevel(int delta);
     bool isTextEditorOpen() const { return m_editor != nullptr; }
     ReconstructionOverlay *reconstruction() const { return m_reconstruction; }
     void setImageCropMode(bool active);
@@ -177,6 +184,7 @@ signals:
     void textAnnotationEditRequested(int page, int annotationId, const QString &text);
     void textEditorFormatChanged(const PageView::TextStyle &style);
     void textEditorClosed();
+    void textEditorListChanged(int style, int level);
     void selectedTextAnnotationStyleChanged(const PageView::TextStyle &style);
     void textAnnotationEdited(int page, int annotationId, const QString &oldText,
                               const PdfEditor::TextBoxContent &content);
@@ -325,6 +333,8 @@ private:
     void positionEditor();
     QRect textBoxViewportRect(const QRect &pageRect, const QRectF &box) const;
     void growEditorToFitText();
+    bool handleEditorListKey(QKeyEvent *key);
+    void emitEditorList();
     void refitEditorLineHeights();
     void positionEditorHandles();
     void destroyEditorHandles();
@@ -434,6 +444,7 @@ private:
     QString m_editorBackground;
     bool m_editorRebuilding = false;
     bool m_editorRefitting = false;
+    int m_defaultListStyle = 0;
     QRectF m_editorOriginalBox;
     QWidget *m_editorMoveHandle = nullptr;
     QWidget *m_editorResizeHandles[4] = {};
