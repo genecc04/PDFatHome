@@ -737,6 +737,7 @@ void MainWindow::placeText(int page, const QRectF &box,
 {
     if (!m_editor)
         return;
+    m_view->preserveTextAnnotationChange(page, {}, box, content);
     EditOperationGuard operation(this);
 
     if (!m_editor->addTextBox(page, box, content)) {
@@ -745,8 +746,7 @@ void MainWindow::placeText(int page, const QRectF &box,
         updateActions();
         return;
     }
-    if (refreshAfterPageEdit({ page }, page))
-        m_view->preserveTextAnnotationChange(page, {}, box, content);
+    refreshAfterPageEdit({ page }, page);
 }
 
 void MainWindow::updateTextAnnotation(int page, int annotationId, const QString &oldText,
@@ -762,6 +762,8 @@ void MainWindow::updateTextAnnotation(int page, int annotationId, const QString 
         return;
     }
 
+    const QRectF currentBounds = m_view->selectedTextAnnotationBounds();
+    m_view->preserveTextAnnotationChange(page, currentBounds, currentBounds, content);
     EditOperationGuard operation(this);
     if (!m_editor->updateTextAnnotation(page, annotationId, oldText, content)) {
         QMessageBox::warning(this, "Edit added text", m_editor->lastError());
@@ -769,10 +771,7 @@ void MainWindow::updateTextAnnotation(int page, int annotationId, const QString 
         updateActions();
         return;
     }
-    if (refreshAfterPageEdit({ page }, page))
-        m_view->preserveTextAnnotationChange(
-            page, m_view->selectedTextAnnotationBounds(),
-            m_view->selectedTextAnnotationBounds(), content);
+    refreshAfterPageEdit({ page }, page);
 }
 
 void MainWindow::deleteTextAnnotation(int page, int annotationId, const QString &text)
@@ -799,6 +798,7 @@ void MainWindow::updateTextAnnotationBounds(int page, int annotationId,
 {
     if (!m_editor)
         return;
+    m_view->preserveTextAnnotationChange(page, oldBounds, bounds, content);
     EditOperationGuard operation(this);
 
     if (!m_editor->setTextAnnotationBounds(page, annotationId, text, bounds)) {
@@ -807,8 +807,7 @@ void MainWindow::updateTextAnnotationBounds(int page, int annotationId,
         updateActions();
         return;
     }
-    if (refreshAfterPageEdit({ page }, page))
-        m_view->preserveTextAnnotationChange(page, oldBounds, bounds, content);
+    refreshAfterPageEdit({ page }, page);
 }
 
 void MainWindow::updateImageStampBounds(int page, const QString &id,

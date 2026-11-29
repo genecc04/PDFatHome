@@ -95,6 +95,9 @@ public:
     int pendingCount() const { return int(m_pending.size()); }
     QVector<PendingReconstructionEdit> takePending();
     void restorePending(const QVector<PendingReconstructionEdit> &edits);
+
+    void showApplied(const QVector<PendingReconstructionEdit> &edits);
+    void clearApplied(int page = -1);
     bool undoLastPending();
     void discardPending();
     void flush();
@@ -119,6 +122,9 @@ private:
     bool isStaged(int page, const QRectF &originalBounds) const;
     QTextDocument *previewDocument(PendingReconstructionEdit &pending, double scale);
     void drawPending(QPainter &painter, int page, const QRect &target);
+    void drawApplied(QPainter &painter, int page, const QRect &target);
+    bool drawEdit(QPainter &painter, PendingReconstructionEdit &pending, const QRect &target,
+                  double scale);
     QRectF editorBoxInPagePoints() const;
     void closeEditor();
     void layoutEditor();
@@ -149,6 +155,7 @@ private:
     int m_hoverPending = -1;
 
     QVector<PendingReconstructionEdit> m_pending;
+    QVector<PendingReconstructionEdit> m_applied;
 
     QTextEdit *m_editor = nullptr;
     int m_editPage = -1;

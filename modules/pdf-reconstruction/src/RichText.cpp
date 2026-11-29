@@ -28,6 +28,24 @@ QString normalizedName(const QString &name)
     return result;
 }
 
+// Fonts whose glyphs are laid out by position in the font, not by Unicode: Word's
+// bullets are the letter-position glyph of "Symbol", dingbats are "Wingdings", and
+// so on. Their glyph for a character has nothing to do with what the character is,
+// so such a font can neither stand in for text in the editor nor be embedded and
+// written to with WinAnsi codes. `key` is a normalizedName().
+bool isSymbolFont(const QString &key)
+{
+    static const char *const prefixes[] = {
+        "symbol", "wingdings", "webdings", "zapfdingbats", "dingbats",
+        "mtextra", "marlett", "bookshelfsymbol", "opensymbol"
+    };
+    for (const char *prefix : prefixes) {
+        if (key.startsWith(QLatin1String(prefix)))
+            return true;
+    }
+    return false;
+}
+
 // Families the standard PDF fonts already cover (metric-compatible).
 bool isStandardFamily(const QString &family)
 {
@@ -52,6 +70,12 @@ QString installedFamilyFor(const QString &pdfFontName)
     // PDF names run family and style together ("Inter-Regular", "ArialMT", "Calibri,Bold").
     // The installed family whose name the PDF name starts with is the match; the longest wins ("Calibri Light" over "Calibri").
     const QString wanted = normalizedName(pdfFontName);
+    if (isSymbolFont(wanted)) {
+        // Treated as not installed: the text (a bullet, say) is shown and written
+        // with the ordinary Arial / Times / Courier equivalent instead.
+        cache.insert(pdfFontName, QString());
+        return {};
+    }
     QString best;
     int bestLength = 0;
     const QStringList families = QFontDatabase::families();
@@ -65,6 +89,18 @@ QString installedFamilyFor(const QString &pdfFontName)
 
     cache.insert(pdfFontName, best);
     return best;
+}
+
+void setExactPixelSize(QFont &font, double pixelSize, int minimumPixels)
+{
+    const int whole = qMax(minimumPixels, qRound(pixelSize));
+    font.setPixelSize(whole);
+
+    // The glyphs are drawn at the nearest whole size; the advance between them is
+    // stretched or squeezed by the difference. Always set (even at 100%) so that a
+    // later "specified properties only" merge of a new size resets the old factor.
+    const double factor = qBound(0.8, pixelSize / whole, 1.25);
+    font.setLetterSpacing(QFont::PercentageSpacing, 100.0 * factor);
 }
 
 QFont qtFont(const QString &pdfFontName, FontFamily family, bool bold, bool italic,
@@ -85,7 +121,7 @@ QFont qtFont(const QString &pdfFontName, FontFamily family, bool bold, bool ital
         name = installed;
 
     QFont font(name);
-    font.setPixelSize(qMax(6, qRound(pixelSize)));
+    setExactPixelSize(font, pixelSize, 6);
     // `bold` and `italic` already include what the font name says (see mergeFontEvidence). 
     // Don't OR the name guess in again: that made it impossible to turn bold or italic off on text from a bold font.
     font.setBold(bold);

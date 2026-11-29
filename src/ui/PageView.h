@@ -323,6 +323,9 @@ private:
     void startAnnotationEditor(int page, int annotationId, const QRectF &boxPoints,
                                const PdfEditor::TextBoxContent &content);
     void positionEditor();
+    QRect textBoxViewportRect(const QRect &pageRect, const QRectF &box) const;
+    void growEditorToFitText();
+    void refitEditorLineHeights();
     void positionEditorHandles();
     void destroyEditorHandles();
     bool handleEditorHandleEvent(QObject *watched, QEvent *event);
@@ -430,6 +433,7 @@ private:
     double m_editorScale = 0.0;
     QString m_editorBackground;
     bool m_editorRebuilding = false;
+    bool m_editorRefitting = false;
     QRectF m_editorOriginalBox;
     QWidget *m_editorMoveHandle = nullptr;
     QWidget *m_editorResizeHandles[4] = {};

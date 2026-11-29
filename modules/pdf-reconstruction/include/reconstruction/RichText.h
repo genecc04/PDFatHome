@@ -22,6 +22,13 @@ inline const int kFontNameProperty = QTextFormat::UserProperty + 1;
 inline const int kFontSizeProperty = QTextFormat::UserProperty + 2;   // points
 inline const int kFontFamilyProperty = QTextFormat::UserProperty + 3; // FontFamily as int
 
+// Sets the pixel size of `font` to the nearest whole pixel (never below
+// minimumPixels) and scales the letter spacing by the rounding that caused, so a
+// line of text keeps the width it has at the exact (fractional) size. QFont can
+// only be asked for whole pixels; without this, text at most zoom levels comes
+// out a few percent wider or narrower than the page and wraps differently.
+void setExactPixelSize(QFont &font, double pixelSize, int minimumPixels = 1);
+
 // The Qt font closest to a PDF font: the PDF's own font if installed, else
 // Arial / Times New Roman / Courier New (metric-compatible with Helvetica /
 // Times / Courier).
@@ -57,14 +64,12 @@ QVector<TextRun> runsFromDocument(const QTextDocument *document, double pixelsPe
 struct PlacedSpan
 {
     QString text;
-    QString baseFont;        // standard PDF font: "Helvetica-Bold", "Times-Italic", ...
+    QString baseFont;
     double sizePoints = 12.0;
     QColor color = QColor(Qt::black);
     bool underlined = false;
     bool bold = false;
     bool italic = false;
-    // The PDF's own font, when installed and not already covered by a standard PDF
-    // font (Arial, Times New Roman and Courier New are). Empty = use baseFont.
     QString systemFamily;
     QPointF origin;          // left end of the baseline, page points, top-left origin
     double width = 0.0;      // points

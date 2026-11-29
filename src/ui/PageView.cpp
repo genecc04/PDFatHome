@@ -5,6 +5,8 @@
 #include "SearchResultModel.h"
 #include "ReconstructionOverlay.h"
 
+#include "reconstruction/RichText.h"
+
 #include <QAbstractItemModel>
 #include <QApplication>
 #include <QClipboard>
@@ -65,6 +67,9 @@ constexpr int kPageTileThreshold = 4096;
 constexpr qint64 kPageTileAreaThreshold = 8 * 1000 * 1000;
 constexpr int kPageCachePrefetchRadius = 2;
 
+constexpr double kTextBoxLineHeight = 1.2;
+constexpr int kEditorBorder = 2;
+
 constexpr int kLoadingFrameSize = 64;
 constexpr int kLoadingDisplaySize = 256;
 constexpr int kLoadingFrameIntervalMs = 80;
@@ -120,7 +125,7 @@ QFont familyFont(const QString &family)
 QTextCharFormat runFormat(const PdfEditor::TextBoxRun &run, double scale)
 {
     QFont font = familyFont(run.family);
-    font.setPixelSize(qMax(1, qRound(run.sizePoints * scale)));
+    Reconstruction::setExactPixelSize(font, run.sizePoints * scale, 1);
     font.setBold(run.bold);
     font.setItalic(run.italic);
     font.setUnderline(run.underline);
@@ -204,6 +209,40 @@ void applyPropertyToRun(PdfEditor::TextBoxRun &run, const PageView::TextStyle &s
     }
 }
 
+double formatSizePoints(const QTextCharFormat &format, double scale)
+{
+    double size = format.property(kRunSizeProperty).toDouble();
+    if (size <= 0.0 && scale > 0.0 && format.font().pixelSize() > 0)
+        size = format.font().pixelSize() / scale;
+    return size;
+}
+
+double tallestRunPoints(const QTextBlock &block, double scale, double fallback)
+{
+    double biggest = 0.0;
+    for (QTextBlock::iterator it = block.begin(); !it.atEnd(); ++it) {
+        const QTextFragment fragment = it.fragment();
+        if (fragment.isValid())
+            biggest = qMax(biggest, formatSizePoints(fragment.charFormat(), scale));
+    }
+    if (biggest <= 0.0)
+        biggest = formatSizePoints(block.charFormat(), scale);
+    return biggest > 0.0 ? biggest : fallback;
+}
+
+void applyTextBoxLineHeights(QTextDocument *document, double scale, double fallbackPoints)
+{
+    QTextCursor cursor(document);
+    for (QTextBlock block = document->begin(); block.isValid(); block = block.next()) {
+        QTextBlockFormat format = block.blockFormat();
+        format.setLineHeight(
+            tallestRunPoints(block, scale, fallbackPoints) * kTextBoxLineHeight * scale,
+            QTextBlockFormat::FixedHeight);
+        cursor.setPosition(block.position());
+        cursor.setBlockFormat(format);
+    }
+}
+
 std::unique_ptr<QTextDocument> makeTextBoxDocument(const PdfEditor::TextBoxContent &content,
                                                    double scale, double widthPx,
                                                    const PdfEditor::TextBoxRun &emptyStyle)
@@ -237,6 +276,7 @@ std::unique_ptr<QTextDocument> makeTextBoxDocument(const PdfEditor::TextBoxConte
         }
     }
 
+    applyTextBoxLineHeights(document.get(), scale, emptyStyle.sizePoints);
     document->setModified(false);
     return document;
 }
@@ -618,6 +658,7 @@ void PageView::finishPendingRasterPreview(int page, const QSize &tilePageSize)
         m_pendingTextAnnotationPreview = TextAnnotationPreview();
     if (m_pendingImageStampPreview.page == page)
         m_pendingImageStampPreview = ImageStampPreview();
+    m_reconstruction->clearApplied(page);
     if (page >= 0 && page < m_pageRects.size()) {
         const QPoint offset(horizontalScrollBar()->value(), verticalScrollBar()->value());
         viewport()->update(m_pageRects.at(page).translated(-offset));
@@ -1564,7 +1605,7 @@ void PageView::drawTextAnnotationPreview(QPainter &painter, int page, const QRec
     if (newBounds.isEmpty() || content.runs.isEmpty())
         return;
 
-    const QRectF area = pageToViewport(target, newBounds);
+    const QRectF area = textBoxViewportRect(target, newBounds);
     const std::unique_ptr<QTextDocument> document =
         makeTextBoxDocument(content, m_scale, area.width(), runForStyle(m_style));
     painter.save();
@@ -1633,7 +1674,7 @@ void PageView::drawPageOverlays(QPainter &painter, int page, const QRect &target
     }
 
     const bool editingAnnotation = m_editor && m_editingTextAnnotation;
-    if (editingAnnotation && m_editorPage == page && m_editorBox != m_editorOriginalBox) {
+    if (editingAnnotation && m_editorPage == page) {
         drawTextAnnotationPreview(painter, page, target, dpr, m_editorOriginalBox,
                                   QRectF(), PdfEditor::TextBoxContent());
     }
@@ -3693,9 +3734,19 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
     if (box.width() < 12 || box.height() < 12)
         return;
 
-    startEditor(page, QRectF((box.x() - pageRect.x()) / m_scale,
-                             (box.y() - pageRect.y()) / m_scale,
-                             box.width() / m_scale, box.height() / m_scale));
+    QRectF boxPoints((box.x() - pageRect.x()) / m_scale,
+                     (box.y() - pageRect.y()) / m_scale,
+                     box.width() / m_scale, box.height() / m_scale);
+    const QSizeF pageSize = m_pageSizes.at(page);
+    boxPoints.setWidth(qMin(pageSize.width(),
+                            qMax(boxPoints.width(), qMax(20.0, 40.0 / m_scale))));
+    boxPoints.setHeight(qMin(pageSize.height(),
+                             qMax(boxPoints.height(), qMax(14.0, 24.0 / m_scale))));
+    boxPoints.moveLeft(qBound(0.0, boxPoints.left(),
+                              qMax(0.0, pageSize.width() - boxPoints.width())));
+    boxPoints.moveTop(qBound(0.0, boxPoints.top(),
+                             qMax(0.0, pageSize.height() - boxPoints.height())));
+    startEditor(page, boxPoints);
 }
 
 // text editor
@@ -3727,10 +3778,18 @@ void PageView::startEditor(int page, const QRectF &boxPoints,
 
     m_editor = new QTextEdit(viewport());
     m_editor->setFrameShape(QFrame::NoFrame);
+    // A scrollbar would take ~16px off the wrap width and wrap the text differently
+    // from the committed box; the box grows with the text instead.
+    m_editor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_editor->setAcceptRichText(false);
     m_editor->installEventFilter(this);
     connect(m_editor, &QTextEdit::textChanged,
             this, &PageView::pendingChangesChanged);
+    connect(m_editor, &QTextEdit::textChanged, this, [this]() {
+        refitEditorLineHeights();
+        growEditorToFitText();
+    });
     connect(m_editor, &QTextEdit::currentCharFormatChanged, this, [this]() {
         if (m_editorRebuilding)
             return;
@@ -3796,8 +3855,10 @@ void PageView::updateEditorBackground()
 
     m_editorBackground = background;
     m_editor->setStyleSheet(
-        QStringLiteral("QTextEdit { background: %1; border: 2px solid #0066cc; }")
-            .arg(background));
+        QStringLiteral("QTextEdit { background: %1; border: %2px solid #0066cc;"
+                       " padding: 0px; }")
+            .arg(background)
+            .arg(kEditorBorder));
 }
 
 void PageView::rebuildEditorDocument()
@@ -3899,6 +3960,8 @@ void PageView::applyEditorFormat(const QTextCharFormat &change)
     if (!m_editor)
         return;
     m_editor->mergeCurrentCharFormat(change);
+    refitEditorLineHeights();
+    growEditorToFitText();
     updateEditorBackground();
     emitEditorFormat();
 }
@@ -3922,7 +3985,7 @@ void PageView::applyEditorProperty(const TextStyle &style, TextProperty property
         break;
     case TextProperty::Size: {
         QFont font;
-        font.setPixelSize(qMax(1, qRound(style.sizePoints * scale)));
+        Reconstruction::setExactPixelSize(font, style.sizePoints * scale, 1);
         change.setFont(font, QTextCharFormat::FontPropertiesSpecifiedOnly);
         change.setProperty(kRunSizeProperty, style.sizePoints);
         break;
@@ -3989,12 +4052,85 @@ void PageView::positionEditor()
 {
     if (!m_editor || m_editorPage < 0 || m_editorPage >= m_pageRects.size())
         return;
-    const QRect page = pageRectInViewport(m_editorPage);
-    m_editor->setGeometry(page.x() + int(m_editorBox.x() * m_scale),
-                          page.y() + int(m_editorBox.y() * m_scale),
-                          qMax(40, int(m_editorBox.width() * m_scale)),
-                          qMax(24, int(m_editorBox.height() * m_scale)));
+    const QRect box = textBoxViewportRect(pageRectInViewport(m_editorPage), m_editorBox);
+    m_editor->setGeometry(box.adjusted(-kEditorBorder, -kEditorBorder,
+                                       kEditorBorder, kEditorBorder));
     positionEditorHandles();
+}
+
+QRect PageView::textBoxViewportRect(const QRect &pageRect, const QRectF &box) const
+{
+    return QRect(pageRect.x() + qRound(box.x() * m_scale),
+                 pageRect.y() + qRound(box.y() * m_scale),
+                 qMax(1, qRound(box.width() * m_scale)),
+                 qMax(1, qRound(box.height() * m_scale)));
+}
+
+void PageView::growEditorToFitText()
+{
+    if (!m_editor || m_editorRebuilding || m_editorPage < 0
+        || m_editorPage >= m_pageSizes.size())
+        return;
+
+    const double scale = m_editorScale > 0.0 ? m_editorScale : m_scale;
+    if (scale <= 0.0)
+        return;
+
+    const double neededPoints = m_editor->document()->size().height() / scale;
+    if (neededPoints <= m_editorBox.height() + 0.01)
+        return;
+
+    const double room = m_pageSizes.at(m_editorPage).height() - m_editorBox.top();
+    const double newHeight = qMin(neededPoints, room);
+    if (newHeight <= m_editorBox.height())
+        return;
+
+    m_editorBox.setHeight(newHeight);
+    positionEditor();
+    viewport()->update();
+}
+
+void PageView::refitEditorLineHeights()
+{
+    if (!m_editor || m_editorRebuilding || m_editorRefitting)
+        return;
+
+    const double scale = m_editorScale > 0.0 ? m_editorScale : m_scale;
+    if (scale <= 0.0)
+        return;
+
+    QTextDocument *document = m_editor->document();
+    const QTextBlock cursorBlock = m_editor->textCursor().block();
+
+    QVector<QPair<int, qreal>> changes;
+    for (QTextBlock block = document->begin(); block.isValid(); block = block.next()) {
+        double points = tallestRunPoints(block, scale, 0.0);
+        if (points <= 0.0 && block == cursorBlock)
+            points = formatSizePoints(m_editor->currentCharFormat(), scale);
+        if (points <= 0.0)
+            points = m_editorTyping.sizePoints;
+
+        const qreal height = points * kTextBoxLineHeight * scale;
+        const QTextBlockFormat format = block.blockFormat();
+        if (format.lineHeightType() == QTextBlockFormat::FixedHeight
+            && qAbs(format.lineHeight() - height) < 0.01)
+            continue;
+        changes.append(qMakePair(block.position(), height));
+    }
+    if (changes.isEmpty())
+        return;
+
+    m_editorRefitting = true;
+    QTextCursor cursor(document);
+    cursor.joinPreviousEditBlock();
+    for (const QPair<int, qreal> &change : std::as_const(changes)) {
+        cursor.setPosition(change.first);
+        QTextBlockFormat format = cursor.blockFormat();
+        format.setLineHeight(change.second, QTextBlockFormat::FixedHeight);
+        cursor.setBlockFormat(format);
+    }
+    cursor.endEditBlock();
+    m_editorRefitting = false;
 }
 
 void PageView::positionEditorHandles()

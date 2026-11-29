@@ -155,12 +155,22 @@ QByteArray richTextFor(const TextBoxContent &content)
         }
     }
 
+    const QString fixedLayout = QStringLiteral("margin:0;padding:0;line-height:1.2;");
+
     QString html = QStringLiteral("<?xml version=\"1.0\"?>"
                                   "<body xmlns=\"http://www.w3.org/1999/xhtml\" "
-                                  "style=\"%1;text-align:%2\">")
-                       .arg(cssForRun(content.leadingRun()), align);
+                                  "style=\"%1%2;text-align:%3\">")
+                       .arg(fixedLayout, cssForRun(content.leadingRun()), align);
     for (const QVector<RichPiece> &paragraph : std::as_const(paragraphs)) {
-        html += QStringLiteral("<p style=\"text-align:") + align + QStringLiteral("\">");
+        // The paragraph's own size sets its line height; the biggest run wins.
+        double tallest = 0.0;
+        for (const RichPiece &piece : paragraph)
+            tallest = qMax(tallest, piece.run.sizePoints);
+        if (tallest <= 0.0)
+            tallest = content.leadingRun().sizePoints;
+        html += QStringLiteral("<p style=\"") + fixedLayout
+                + QStringLiteral("font-size:") + QString::number(tallest, 'f', 1)
+                + QStringLiteral("pt;text-align:") + align + QStringLiteral("\">");
         if (paragraph.isEmpty())
             html += QStringLiteral("<br/>");
         for (const RichPiece &piece : paragraph) {
@@ -172,6 +182,11 @@ QByteArray richTextFor(const TextBoxContent &content)
     }
     html += QStringLiteral("</body>");
     return html.toUtf8();
+}
+
+bool needsRichText(const TextBoxContent &, const TextBoxRun &)
+{
+    return true;
 }
 
 void applyCssToRun(const QString &css, TextBoxRun *run)
@@ -1400,7 +1415,7 @@ bool PdfEditor::addTextBox(int pageIndex, const QRectF &box, const TextBoxConten
         .append(QUuid::createUuid().toString(QUuid::WithoutBraces)).toUtf8();
     const char *cText = textUtf8.constData();
     const char *cFont = fontUtf8.constData();
-    const bool rich = !content.isUniform() || lead.underline || content.alignment == 3;
+    const bool rich = needsRichText(content, lead);
     const int quadding = quaddingFor(content.alignment);
     const QByteArray richUtf8 = rich ? richTextFor(content) : QByteArray();
     const float fontSize = float(lead.sizePoints);
@@ -1423,6 +1438,7 @@ bool PdfEditor::addTextBox(int pageIndex, const QRectF &box, const TextBoxConten
         pdf_dict_puts_drop(m_ctx, pdf_annot_obj(m_ctx, annot), "NM",
                            pdf_new_text_string(m_ctx, annotationName.constData()));
         pdf_set_annot_rect(m_ctx, annot, rect);
+        pdf_set_annot_border(m_ctx, annot, 0.0f);
         pdf_set_annot_default_appearance(m_ctx, annot, cFont, fontSize, 3, color);
         pdf_set_annot_contents(m_ctx, annot, cText);
         pdf_dict_puts_drop(m_ctx, pdf_annot_obj(m_ctx, annot), "Q",
@@ -1621,7 +1637,7 @@ bool PdfEditor::updateTextAnnotation(int pageIndex, int annotationId,
 
     const TextBoxRun lead = content.leadingRun();
     const QByteArray newTextUtf8 = newText.toUtf8();
-    const bool rich = !content.isUniform() || lead.underline || content.alignment == 3;
+    const bool rich = needsRichText(content, lead);
     const int quadding = quaddingFor(content.alignment);
     const QByteArray richUtf8 = rich ? richTextFor(content) : QByteArray();
     const QByteArray fontUtf8 =

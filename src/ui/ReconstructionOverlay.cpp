@@ -24,6 +24,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -217,6 +218,7 @@ void ReconstructionOverlay::setResult(
 
 void ReconstructionOverlay::reset()
 {
+    m_applied.clear();
     cancelEdit();
     setAddTextMode(false);
     m_result.reset();
@@ -234,6 +236,8 @@ void ReconstructionOverlay::reset()
 
 void ReconstructionOverlay::paint(QPainter &painter, int page, const QRect &target)
 {
+    drawApplied(painter, page, target);
+
     if (!m_active)
         return;
 
@@ -284,21 +288,8 @@ void ReconstructionOverlay::drawPending(QPainter &painter, int page, const QRect
         if (m_editor && m_editPage == page && sameBounds(edit.paragraph.bounds, m_edited.bounds))
             continue;
 
-        if (!edit.isNew)
-            painter.fillRect(m_view->pageToViewport(target, edit.paragraph.bounds),
-                             edit.paragraph.backgroundColor);
-
-        if (isDeletion(edit))
+        if (!drawEdit(painter, pending, target, scale))
             continue;
-
-        QTextDocument *document = previewDocument(pending, scale);
-        const QRectF region = m_view->pageToViewport(target, edit.region);
-        const double top = target.y() + edit.firstBaselineY * scale
-                           - Reconstruction::firstBaselineOffset(document);
-        painter.save();
-        painter.translate(region.x(), top);
-        document->drawContents(&painter);
-        painter.restore();
 
         const bool hovered = (i == m_hoverPending);
         const QRectF box = m_view->pageToViewport(target, pending.box);
@@ -310,13 +301,74 @@ void ReconstructionOverlay::drawPending(QPainter &painter, int page, const QRect
     }
 }
 
+bool ReconstructionOverlay::drawEdit(QPainter &painter, PendingReconstructionEdit &pending,
+                                     const QRect &target, double scale)
+{
+    const ReconstructionEdit &edit = pending.edit;
+
+    if (!edit.isNew)
+        painter.fillRect(m_view->pageToViewport(target, edit.paragraph.bounds),
+                         edit.paragraph.backgroundColor);
+
+    if (isDeletion(edit))
+        return false;
+
+    QTextDocument *document = previewDocument(pending, scale);
+    const QRectF region = m_view->pageToViewport(target, edit.region);
+    const double top = target.y() + edit.firstBaselineY * scale
+                       - Reconstruction::firstBaselineOffset(document);
+
+    // Whole pixels, the way the editor is positioned, so committing the text does
+    // not nudge it by a fraction of a pixel.
+    painter.save();
+    painter.translate(qRound(region.x()), qRound(top));
+    document->drawContents(&painter);
+    painter.restore();
+    return true;
+}
+
+void ReconstructionOverlay::drawApplied(QPainter &painter, int page, const QRect &target)
+{
+    if (m_applied.isEmpty())
+        return;
+
+    const double scale = m_view->m_scale;
+    for (PendingReconstructionEdit &applied : m_applied) {
+        if (applied.edit.page == page)
+            drawEdit(painter, applied, target, scale);
+    }
+}
+
+void ReconstructionOverlay::showApplied(const QVector<PendingReconstructionEdit> &edits)
+{
+    m_applied = edits;
+    m_view->viewport()->update();
+}
+
+void ReconstructionOverlay::clearApplied(int page)
+{
+    if (m_applied.isEmpty())
+        return;
+
+    if (page < 0) {
+        m_applied.clear();
+    } else {
+        m_applied.erase(std::remove_if(m_applied.begin(), m_applied.end(),
+                                       [page](const PendingReconstructionEdit &applied) {
+                                           return applied.edit.page == page;
+                                       }),
+                        m_applied.end());
+    }
+    m_view->viewport()->update();
+}
+
 QTextDocument *ReconstructionOverlay::previewDocument(PendingReconstructionEdit &pending,
                                                       double scale)
 {
     if (!pending.preview || !qFuzzyCompare(pending.previewScale, scale)) {
         pending.preview.reset(Reconstruction::makeDocument(
                                   pending.edit.paragraph, scale,
-                                  pending.edit.region.width() * scale).release());
+                                  qRound(pending.edit.region.width() * scale)).release());
         pending.previewScale = scale;
     }
     return pending.preview.get();
@@ -653,7 +705,7 @@ void ReconstructionOverlay::layoutEditor()
                      m_edited.bounds.width() * scale, m_edited.bounds.height() * scale);
 
     m_minHeight = qMax(int(m_boxHeight * scale), 20) + 2;
-    m_editor->setGeometry(int(region.x()) - 1, int(box.y()) - 1,
+    m_editor->setGeometry(qRound(region.x()) - 1, int(box.y()) - 1,
                           qRound(region.width()) + 2, m_minHeight);
 
     const double baselinePx = pageRect.y() + (m_baseline + m_offset.y()) * scale;
@@ -1215,7 +1267,7 @@ void ReconstructionOverlay::setFontSize(double points)
         return;
 
     QFont font;
-    font.setPixelSize(qMax(6, qRound(points * m_editScale)));
+    Reconstruction::setExactPixelSize(font, points * m_editScale, 6);
 
     QTextCharFormat change;
     change.setFont(font, QTextCharFormat::FontPropertiesSpecifiedOnly);

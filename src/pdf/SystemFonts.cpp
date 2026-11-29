@@ -19,6 +19,7 @@ struct SfntInfo
     bool plainTrueType = false;
     bool variable = false;
     bool hasOs2 = false;
+    bool hasUnicodeCmap = false;
     int fsType = 0;
     int weightClass = 400;
     bool italic = false;
@@ -58,6 +59,23 @@ inline SfntInfo readSfntInfo(const unsigned char *data, size_t size)
 
         if (std::memcmp(entry, "fvar", 4) == 0) {
             info.variable = true;
+        } else if (std::memcmp(entry, "cmap", 4) == 0 && length >= 4
+                   && offset + length <= size) {
+            // Text is written to the PDF as WinAnsi codes, which a viewer turns into
+            // glyphs through the font's Unicode map. A font with only a symbol map
+            // (Symbol, Wingdings...) gets some other glyph; for a bullet, the Mac
+            // Roman position of "bullet" is the infinity sign in Symbol.
+            const unsigned char *table = data + offset;
+            const unsigned subtables = be16(table + 2);
+            if (4 + size_t(subtables) * 8 <= length) {
+                for (unsigned s = 0; s < subtables; ++s) {
+                    const unsigned char *record = table + 4 + 8 * s;
+                    const unsigned platform = be16(record);
+                    const unsigned encoding = be16(record + 2);
+                    if (platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10)))
+                        info.hasUnicodeCmap = true;
+                }
+            }
         } else if (std::memcmp(entry, "OS/2", 4) == 0 && length >= 68
                    && offset + length <= size) {
             const unsigned char *table = data + offset;
@@ -93,7 +111,7 @@ EmbeddableFont readFontFile(HDC dc, const QString &family, bool bold, bool itali
 
     const SfntInfo info = readSfntInfo(reinterpret_cast<const unsigned char *>(data.constData()),
                                        size_t(data.size()));
-    if (!info.plainTrueType || info.variable || !info.hasOs2)
+    if (!info.plainTrueType || info.variable || !info.hasOs2 || !info.hasUnicodeCmap)
         return {};
     if (info.fsType & 0x0002)
         return {};

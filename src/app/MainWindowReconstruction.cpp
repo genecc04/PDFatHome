@@ -148,6 +148,10 @@ void MainWindow::applyReconstruction()
         return;
 
     overlay->reset();
+    // Keep the edited text on screen while the PDF is rewritten and re-rendered.
+    // Without this the page falls back to its original text for a moment and the
+    // edit appears to jump when the new render lands.
+    overlay->showApplied(pending);
 
     constexpr bool kEmbedSystemFonts = true;
     QHash<QString, SystemFonts::EmbeddableFont> fonts;
@@ -209,6 +213,7 @@ void MainWindow::applyReconstruction()
 
     auto giveUp = [&]() {
         reopenEditor(m_history.current());
+        overlay->clearApplied();
         overlay->restorePending(pending);
         if (m_reconstructAction->isChecked())
             requestReconstruction();
@@ -231,6 +236,7 @@ void MainWindow::applyReconstruction()
     }
 
     if (!refreshAfterPageEdit(pages, m_view->currentPage())) {
+        overlay->clearApplied();
         overlay->restorePending(pending);
         if (m_reconstructAction->isChecked())
             requestReconstruction();
@@ -245,8 +251,8 @@ void MainWindow::applyReconstruction()
                            "were replaced with \"?\".").arg(unsupported);
     if (!notEmbedded.isEmpty())
         message += QString(" %1 can't be embedded in a PDF (variable, OpenType/CFF, "
-                           "collection or restricted font), so a standard PDF font was "
-                           "used instead.")
+                           "collection, symbol or restricted font), so a standard PDF font "
+                           "was used instead.")
                        .arg(notEmbedded.join(QStringLiteral(", ")));
     statusBar()->showMessage(message, 8000);
 }
