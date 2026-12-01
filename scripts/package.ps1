@@ -81,6 +81,7 @@ try {
     }
 
     Copy-Item "README.md" $stagePath
+    Copy-Item "PRIVACY.md" $stagePath
     Copy-Item "LICENSE" $stagePath
     Copy-Item "THIRD_PARTY_NOTICES.md" $stagePath
     Copy-Item "licenses" $stagePath -Recurse

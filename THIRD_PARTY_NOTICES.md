@@ -161,13 +161,15 @@ is not identified here as third-party material.
   script installs `tessdata/` and `licenses/` as well.
 - Release assets are `PDFhome-Setup-<version>.exe` (Inno Setup installer) and
   `PDFhome-windows.zip` (portable). Both must contain the same program files and
-  the same `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `licenses/` folder. The installer
-  must install these notices alongside the program, and the Qt DLLs must remain
-  separate files that can be replaced with compatible modified versions.
+  the same `README.md`, `PRIVACY.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
+  `licenses/` folder. The privacy policy must be present because the README links to it.
+  The installer must install these files alongside the program, and the Qt DLLs must
+  remain separate files that can be replaced with compatible modified versions.
 - The MSIX package (`PDFhome.msix`, built for Microsoft Store submission and not
   attached to the GitHub Release) is staged from the same folder as the installer, so
-  it should carry the same program files, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
-  `licenses/` folder. Check this in the built package. The package also declares
+  it should carry the same program files, `README.md`, `PRIVACY.md`, `LICENSE`,
+  `THIRD_PARTY_NOTICES.md`, and `licenses/` folder. Check this in the built package.
+  The package also declares
   Microsoft's C++ runtime framework package (`Microsoft.VCLibs.140.00.UWPDesktop`) as a
   dependency; the Store installs it, and it is not bundled in the package.
 - Microsoft Store listing: the Store applies its own default license terms to an app

@@ -233,7 +233,7 @@ jobs:
           }
 
           # AGPL / third-party notices ship with the binary.
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md $dist
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, PRIVACY.md $dist
           Copy-Item licenses $dist -Recurse
 
           # The copyright/license file of every vcpkg library in this build (MuPDF,
