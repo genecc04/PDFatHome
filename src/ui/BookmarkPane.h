@@ -3,6 +3,7 @@
 #include <QTreeView>
 
 class QStandardItemModel;
+class QPaintEvent;
 class PdfEditor;
 
 class BookmarkPane : public QTreeView
@@ -16,6 +17,10 @@ public:
 signals:
     void bookmarkSelected(int page, QPointF location);
 
+protected:
+    void paintEvent(QPaintEvent *event) override;
+
 private:
     QStandardItemModel *m_model = nullptr;
+    QString m_emptyMessage;
 };

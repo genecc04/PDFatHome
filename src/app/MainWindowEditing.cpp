@@ -518,6 +518,8 @@ void MainWindow::movePage(int from, int to)
 
     if (!m_editor->movePage(from, to)) {
         QMessageBox::warning(this, "Move failed", m_editor->lastError());
+        reopenEditor(m_history.current());
+        updateActions();
         return;
     }
 

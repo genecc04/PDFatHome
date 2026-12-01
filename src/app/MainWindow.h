@@ -170,6 +170,7 @@ private:
     PageView *m_view = nullptr;
     QSpinBox *m_pageBox = nullptr;
     QLabel *m_pageCountLabel = nullptr;
+    QLabel *m_zoomLabel = nullptr;
     ThumbnailPane *m_thumbnails = nullptr;
     QDockWidget *m_pagesDock = nullptr;
     SearchPane *m_search = nullptr;

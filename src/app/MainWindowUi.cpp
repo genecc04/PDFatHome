@@ -30,6 +30,7 @@
 #include <QHBoxLayout>
 #include <QListWidget>
 #include <QScrollArea>
+#include <QShortcut>
 #include <QStackedWidget>
 #include <QVBoxLayout>
 #include <QPainter>
@@ -128,6 +129,18 @@ void MainWindow::setupViewer()
     m_view->setDocument(m_document);
     m_view->setZoomMode(PageView::ZoomMode::FitToWidth);
     setCentralWidget(m_view);
+
+    m_zoomLabel = new QLabel(this);
+    m_zoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_zoomLabel->setMinimumWidth(
+        m_zoomLabel->fontMetrics().horizontalAdvance(QStringLiteral("Zoom: 400%")) + 12);
+    statusBar()->addPermanentWidget(m_zoomLabel);
+    m_zoomLabel->setVisible(false);
+    connect(m_view, &PageView::zoomChanged, this, [this](double factor) {
+        m_zoomLabel->setVisible(factor > 0.0);
+        if (factor > 0.0)
+            m_zoomLabel->setText(QStringLiteral("Zoom: %1%").arg(qRound(factor * 100.0)));
+    });
 
     connect(m_view, &PageView::textPlaced, this, &MainWindow::placeText);
     connect(m_view, &PageView::textAnnotationEditRequested, m_view,
@@ -342,6 +355,10 @@ void MainWindow::setupSearchPane()
                 m_view->jumpToPage(page, location);
                 m_view->setCurrentSearchResultIndex(index);
             });
+    auto *findNext = new QShortcut(QKeySequence(Qt::Key_F3), this);
+    connect(findNext, &QShortcut::activated, m_search, &SearchPane::findNext);
+    auto *findPrevious = new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this);
+    connect(findPrevious, &QShortcut::activated, m_search, &SearchPane::findPrevious);
 }
 
 void MainWindow::setupBookmarkPane()
@@ -454,6 +471,7 @@ void MainWindow::setupMenus()
         }
     });
 
+    editMenu->addSeparator();
     m_redactAction = editMenu->addAction("&Mark redaction");
     m_redactAction->setCheckable(true);
     m_redactAction->setShortcut(Qt::CTRL | Qt::SHIFT | Qt::Key_R);
@@ -483,6 +501,7 @@ void MainWindow::setupMenus()
     connect(m_clearRedactionsAction, &QAction::triggered,
             m_view, &PageView::clearRedactionAreas);
 
+    editMenu->addSeparator();
     m_signAction = editMenu->addAction("Certificate-based digital &signature...");
     m_signAction->setCheckable(true);
     connect(m_signAction, &QAction::toggled, this, [this](bool on) {
@@ -511,6 +530,7 @@ void MainWindow::setupMenus()
     toolGroup->addAction(m_signAction);
     toolGroup->addAction(m_esignAction);
     toolGroup->addAction(m_reconstructAction);
+    editMenu->addSeparator();
     editMenu->addAction(m_reconstructAction);
     editMenu->addAction(m_applyReconstructionAction);
     editMenu->addAction(m_discardReconstructionAction);
@@ -693,7 +713,7 @@ void MainWindow::setupToolsToolbar()
 
     toolbar->addAction(m_redactAction);
     m_redactAction->setIcon(QIcon(":/icons/markredaction.png"));
-    m_redactAction->setText("Mark redaction");
+    m_redactAction->setText("&Mark redaction");
     m_redactAction->setToolTip(
         "Mark rectangular areas for removal from a separate redacted PDF copy");
 
@@ -1041,7 +1061,7 @@ void MainWindow::setupToolsPane()
     redactionLayout->addLayout(areaButtons);
 
     m_applyRedactionsAction->setIcon(QIcon(":/icons/applyredaction.png"));
-    m_applyRedactionsAction->setText("Apply redaction");
+    m_applyRedactionsAction->setText("Apply reda&ction...");
     m_applyRedactionsAction->setToolTip(
         "Apply marked redactions and save a separate PDF copy");
     redactionLayout->addWidget(actionButton(m_applyRedactionsAction, "Apply redaction..."));
@@ -1150,6 +1170,7 @@ void MainWindow::setupToolsPane()
                              QDockWidget::DockWidgetMovable);
     addDockWidget(Qt::RightDockWidgetArea, m_toolsDock);
     resizeDocks({ m_toolsDock }, { 260 }, Qt::Horizontal);
+    m_toolsDock->hide();
 
     if (m_viewMenu) {
         const QList<QAction *> viewActions = m_viewMenu->actions();
@@ -1173,7 +1194,10 @@ void MainWindow::setupToolsPane()
         else if (m_redactAction->isChecked() || m_view->hasRedactionAreas())
             page = kToolsPageRedaction;
 
+        const int previousPage = stack->currentIndex();
         stack->setCurrentIndex(page);
+        if (page != kToolsPageNone && page != previousPage)
+            m_toolsDock->show();
         reconstructSection->setVisible(reconstructing);
         textBoxSection->setVisible(!reconstructing);
 
@@ -1186,7 +1210,11 @@ void MainWindow::setupToolsPane()
 
     for (QAction *action : { m_addTextAction, m_drawAction, m_redactAction,
                              m_reconstructAction, m_esignAction }) {
-        connect(action, &QAction::toggled, this, [updatePane](bool) { updatePane(); });
+        connect(action, &QAction::toggled, this, [this, updatePane](bool on) {
+            updatePane();
+            if (on)
+                m_toolsDock->show();
+        });
     }
     connect(m_esignAction, &QAction::toggled, this, [this](bool on) {
         if (on)

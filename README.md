@@ -76,6 +76,7 @@ diagnostic log stored in your user profile are not part of the installation. See
 | Open / Save / Save As | Ctrl+O / Ctrl+S / Ctrl+Shift+S |
 | Undo / Redo | Ctrl+Z / Ctrl+Y |
 | Find | Ctrl+F |
+| Next / previous search match | F3 / Shift+F3 |
 | Show or hide the Pages panel / Bookmarks panel | F4 / Ctrl+B |
 | Copy selected text / Select all text | Ctrl+C / Ctrl+A |
 | Rotate left / right | Ctrl+L / Ctrl+R |
@@ -88,6 +89,9 @@ diagnostic log stored in your user profile are not part of the installation. See
 | Cancel what you are placing | Esc |
 | Finish editing a text box | Ctrl+Enter |
 | Bold / italic / underline while editing text | Ctrl+B / Ctrl+I / Ctrl+U |
+
+The Tools panel starts hidden on a fresh install and opens when you select a tool.
+You can also show or hide it from the View menu; saved window layouts are restored.
 | Nudge text in reconstruct mode (Shift for bigger steps) | Alt + arrow keys |
 
 ## Known limitations
@@ -125,7 +129,8 @@ diagnostic log stored in your user profile are not part of the installation. See
   reconstruct mode, to find regions you can edit; it does not make the rest of the page
   searchable.
 - Inserting pages from a password-protected PDF is not supported.
-- Bookmarks are not updated after you delete or reorder pages.
+- When a page is deleted, bookmarks to it keep their titles and children but lose
+  their destinations. Bookmarks to retained pages continue to follow those pages.
 - Reordered or extracted files lose their accessibility tagging.
 - Built and tested on Windows with MSVC only.
 

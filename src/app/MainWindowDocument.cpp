@@ -310,7 +310,12 @@ void MainWindow::finishDocumentLoad(const QString &path, const QString &password
         if (result->workingCopyCreated)
             removeTempFile(workingPath);
         endLoading();
-        QMessageBox::warning(this, "Error", "Could not open that PDF.");
+
+        const QString reason = result->error.trimmed();
+        QMessageBox::warning(
+            this, "Error",
+            QStringLiteral("Could not open \"%1\".").arg(QFileInfo(path).fileName())
+                + (reason.isEmpty() ? QString() : QStringLiteral("\n\n") + reason));
         return;
     }
 

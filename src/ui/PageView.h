@@ -173,6 +173,7 @@ public:
 
 signals:
     void currentPageChanged(int page);
+    void zoomChanged(double factor);
     void visiblePageRangeChanged(int firstPage, int lastPage);
     void textPlaced(int page, const QRectF &boxPoints,
                     const PdfEditor::TextBoxContent &content);

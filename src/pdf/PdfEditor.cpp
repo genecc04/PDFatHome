@@ -64,6 +64,143 @@ int collectSearchQuads(fz_context *, void *opaque, int count, fz_quad *quads)
 
 using Geometry::segmentDistanceSquared;
 
+pdf_obj *lookupBookmarkName(fz_context *ctx, pdf_document *doc, pdf_obj *name)
+{
+    pdf_obj *result = pdf_lookup_dest(ctx, doc, name);
+    if (result)
+        return result;
+    if (!pdf_is_name(ctx, name))
+        return pdf_lookup_name(ctx, doc, PDF_NAME(Dests), name);
+
+    pdf_obj *text = nullptr;
+    fz_var(text);
+    fz_var(result);
+    fz_try(ctx)
+    {
+        text = pdf_new_text_string(ctx, pdf_to_name(ctx, name));
+        result = pdf_lookup_name(ctx, doc, PDF_NAME(Dests), text);
+    }
+    fz_always(ctx)
+    {
+        pdf_drop_obj(ctx, text);
+    }
+    fz_catch(ctx)
+    {
+        fz_rethrow(ctx);
+    }
+    return result;
+}
+
+pdf_obj *resolveBookmarkDestination(fz_context *ctx, pdf_document *doc, pdf_obj *dest)
+{
+    for (int depth = 0; dest && depth < 32; ++depth) {
+        if (pdf_is_array(ctx, dest))
+            return dest;
+        if (pdf_is_name(ctx, dest) || pdf_is_string(ctx, dest))
+            dest = lookupBookmarkName(ctx, doc, dest);
+        else if (pdf_is_dict(ctx, dest))
+            dest = pdf_dict_get(ctx, dest, PDF_NAME(D));
+        else
+            return nullptr;
+    }
+    return nullptr;
+}
+
+void updateBookmarkDestination(fz_context *ctx, pdf_document *doc, pdf_obj *owner,
+                               pdf_obj *key, pdf_obj *removeOwner, pdf_obj *removeKey,
+                               int deletedPage, bool preparingReorder)
+{
+    pdf_obj *original = pdf_dict_get(ctx, owner, key);
+    if (!original)
+        return;
+    pdf_obj *dest = resolveBookmarkDestination(ctx, doc, original);
+    if (!dest) {
+        if (preparingReorder && (pdf_is_name(ctx, original) || pdf_is_string(ctx, original)))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Cannot preserve unresolved bookmark destination: %s.",
+                     pdf_is_name(ctx, original) ? pdf_to_name(ctx, original)
+                                                : pdf_to_text_string(ctx, original));
+        return;
+    }
+
+    pdf_obj *page = pdf_array_get(ctx, dest, 0);
+    const bool numberedPage = pdf_is_int(ctx, page);
+    if (numberedPage) {
+        const int number = pdf_to_int(ctx, page);
+        if (number < 0 || number >= pdf_count_pages(ctx, doc))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid bookmark page number.");
+        page = pdf_lookup_page_obj(ctx, doc, number);
+    }
+
+    if (deletedPage >= 0
+        && pdf_objcmp(ctx, page, pdf_lookup_page_obj(ctx, doc, deletedPage)) == 0) {
+        pdf_dict_del(ctx, removeOwner, removeKey);
+        return;
+    }
+
+    if (numberedPage || (preparingReorder && dest != original)) {
+        pdf_obj *copy = nullptr;
+        fz_var(copy);
+        fz_try(ctx)
+        {
+            copy = pdf_copy_array(ctx, dest);
+            if (numberedPage)
+                pdf_array_put(ctx, copy, 0, page);
+            pdf_dict_put(ctx, owner, key, copy);
+        }
+        fz_always(ctx)
+        {
+            pdf_drop_obj(ctx, copy);
+        }
+        fz_catch(ctx)
+        {
+            fz_rethrow(ctx);
+        }
+    }
+}
+
+void updateBookmarkTree(fz_context *ctx, pdf_document *doc, pdf_obj *item,
+                        pdf_mark_bits *marks, int deletedPage, bool preparingReorder)
+{
+    for (; item; item = pdf_dict_get(ctx, item, PDF_NAME(Next))) {
+        if (pdf_mark_bits_set(ctx, marks, item))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Cycle detected in bookmarks.");
+
+        updateBookmarkDestination(ctx, doc, item, PDF_NAME(Dest), item, PDF_NAME(Dest),
+                                  deletedPage, preparingReorder);
+        pdf_obj *action = pdf_dict_get(ctx, item, PDF_NAME(A));
+        if (pdf_name_eq(ctx, pdf_dict_get(ctx, action, PDF_NAME(S)), PDF_NAME(GoTo)))
+            updateBookmarkDestination(ctx, doc, action, PDF_NAME(D), item, PDF_NAME(A),
+                                      deletedPage, preparingReorder);
+        updateBookmarkTree(ctx, doc, pdf_dict_get(ctx, item, PDF_NAME(First)), marks,
+                           deletedPage, preparingReorder);
+    }
+}
+
+void updateBookmarksForPageChange(fz_context *ctx, pdf_document *doc, int deletedPage,
+                                  bool preparingReorder)
+{
+    pdf_obj *root = pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Root));
+    pdf_obj *outlines = pdf_dict_get(ctx, root, PDF_NAME(Outlines));
+    if (!outlines)
+        return;
+    pdf_mark_bits *marks = nullptr;
+    fz_var(marks);
+    fz_try(ctx)
+    {
+        marks = pdf_new_mark_bits(ctx, doc);
+        updateBookmarkTree(ctx, doc, pdf_dict_get(ctx, outlines, PDF_NAME(First)), marks,
+                           deletedPage, preparingReorder);
+    }
+    fz_always(ctx)
+    {
+        pdf_drop_mark_bits(ctx, marks);
+    }
+    fz_catch(ctx)
+    {
+        fz_rethrow(ctx);
+    }
+}
+
 struct LineSegment {
     QPointF start;
     QPointF end;
@@ -1041,6 +1178,7 @@ bool PdfEditor::deletePage(int pageIndex)
         if (count <= 1)
             fz_throw(m_ctx, FZ_ERROR_GENERIC, "A PDF must keep at least one page.");
 
+        updateBookmarksForPageChange(m_ctx, m_doc, pageIndex, false);
         pdf_delete_page(m_ctx, m_doc, pageIndex);
     }
     fz_catch(m_ctx)
@@ -1088,6 +1226,7 @@ bool PdfEditor::movePage(int fromIndex, int toIndex)
 
     fz_try(m_ctx)
     {
+        updateBookmarksForPageChange(m_ctx, m_doc, -1, true);
         pdf_rearrange_pages(m_ctx, m_doc, count, pages, PDF_CLEAN_STRUCTURE_DROP);
     }
     fz_catch(m_ctx)

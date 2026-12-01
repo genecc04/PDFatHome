@@ -38,8 +38,14 @@ void SearchResultModel::setSearchString(const QString &text)
     m_resultsByPage.clear();
     endResetModel();
 
-    if (m_source.isEmpty() || m_searchString.isEmpty())
+    if (m_source.isEmpty() || m_searchString.isEmpty()) {
+        m_state = State::Idle;
+        emit stateChanged();
         return;
+    }
+
+    m_state = State::Searching;
+    emit stateChanged();
 
     const quint64 generation = m_searchGeneration;
     const QString query = m_searchString;
@@ -79,6 +85,8 @@ void SearchResultModel::setSearchString(const QString &text)
                         m_resultsByPage[result.page].append(result);
                     endResetModel();
 
+                    m_state = error.isEmpty() ? State::Complete : State::Failed;
+                    emit stateChanged();
                     if (!error.isEmpty())
                         emit searchFailed(error);
                 },

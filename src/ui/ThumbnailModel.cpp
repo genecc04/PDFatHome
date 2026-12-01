@@ -18,6 +18,35 @@ constexpr int kMaxInFlight = 2;
 constexpr int kMaxQueuedRenders = 32;
 constexpr int kThumbnailCacheKilobytes = 12 * 1024;
 constexpr int kThumbnailPrefetchRadius = 4;
+
+QImage centerOnCanvas(const QImage &page, const QSize &canvasPixels)
+{
+    QImage canvas(canvasPixels, QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::transparent);
+
+    QPainter painter(&canvas);
+    const QRect pageRect((canvasPixels.width() - page.width()) / 2,
+                         (canvasPixels.height() - page.height()) / 2,
+                         page.width(), page.height());
+    painter.drawImage(pageRect.topLeft(), page);
+    painter.setPen(QColor(160, 160, 160));
+    painter.drawRect(pageRect.adjusted(0, 0, -1, -1));
+    painter.end();
+    return canvas;
+}
+
+const QPixmap &placeholderPixmap()
+{
+    static const QPixmap placeholder = []() {
+        QPixmap pixmap(ThumbnailModel::kThumbWidth, ThumbnailModel::kThumbHeight);
+        pixmap.fill(Qt::white);
+        QPainter painter(&pixmap);
+        painter.setPen(QColor(210, 210, 210));
+        painter.drawRect(pixmap.rect().adjusted(0, 0, -1, -1));
+        return pixmap;
+    }();
+    return placeholder;
+}
 }
 
 ThumbnailModel::ThumbnailModel(QObject *parent)
@@ -172,14 +201,16 @@ void ThumbnailModel::dispatchRenders()
                 QImage thumbnail;
                 QString error;
                 if (renderer.open(source, &error)) {
-                    QImage rendered = renderer.renderThumbnail(
+                    const QImage rendered = renderer.renderThumbnail(
                         page, QSizeF(kThumbWidth * dpr, kThumbHeight * dpr), &error);
                     if (rendered.isNull()) {
                         if (error.isEmpty())
                             error = QStringLiteral("Renderer returned an empty image.");
                     } else {
-                        rendered.setDevicePixelRatio(dpr);
-                        thumbnail = std::move(rendered);
+                        thumbnail = centerOnCanvas(
+                            rendered,
+                            QSize(qRound(kThumbWidth * dpr), qRound(kThumbHeight * dpr)));
+                        thumbnail.setDevicePixelRatio(dpr);
                     }
                 }
                 QMetaObject::invokeMethod(
@@ -244,8 +275,11 @@ QVariant ThumbnailModel::data(const QModelIndex &index, int role) const
         return QString::number(page + 1);
 
     if (role == Qt::DecorationRole) {
-        if (QPixmap *cached = m_cache.object(page))
+        if (QPixmap *cached = m_cache.object(page)) {
+            if (cached->isNull())
+                return placeholderPixmap();
             return *cached;
+        }
 
         if (!m_queuedPages.contains(page)) {
             if (m_renderQueue.size() < kMaxQueuedRenders) {
@@ -257,16 +291,7 @@ QVariant ThumbnailModel::data(const QModelIndex &index, int role) const
                 m_renderQueueSaturated = true;
             }
         }
-
-        static const QPixmap placeholder = []() {
-            QPixmap pixmap(kThumbWidth, kThumbHeight);
-            pixmap.fill(Qt::white);
-            QPainter painter(&pixmap);
-            painter.setPen(QColor(210, 210, 210));
-            painter.drawRect(pixmap.rect().adjusted(0, 0, -1, -1));
-            return pixmap;
-        }();
-        return placeholder;
+        return placeholderPixmap();
     }
 
     return {};

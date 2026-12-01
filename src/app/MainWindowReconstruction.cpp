@@ -23,7 +23,7 @@ void MainWindow::setupReconstruction()
     m_reconstruction = new ReconstructionController(this);
     ReconstructionOverlay *overlay = m_view->reconstruction();
 
-    m_reconstructAction = new QAction("Show text &regions (reconstruct)", this);
+    m_reconstructAction = new QAction("Reconstruct", this);
     m_reconstructAction->setCheckable(true);
     m_reconstructAction->setEnabled(false);
     m_reconstructAction->setToolTip("Find the text on this page and outline it.");

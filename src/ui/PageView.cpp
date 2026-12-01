@@ -807,6 +807,7 @@ void PageView::recalculateLayout(bool keepPosition)
     viewport()->update();
     updateCurrentPage();
     trimPageImageCaches();
+    emit zoomChanged(m_pageSizes.isEmpty() ? 0.0 : zoomFactor());
 }
 
 // navigation
@@ -1128,7 +1129,10 @@ void PageView::setSearchModel(SearchResultModel *model)
     if (!m_search)
         return;
     auto repaint = [this]() { viewport()->update(); };
-    connect(m_search, &QAbstractItemModel::modelReset, this, repaint);
+    connect(m_search, &QAbstractItemModel::modelReset, this, [this, repaint]() {
+        m_searchIndex = -1;
+        repaint();
+    });
     connect(m_search, &QAbstractItemModel::rowsInserted, this, repaint);
 }
 
