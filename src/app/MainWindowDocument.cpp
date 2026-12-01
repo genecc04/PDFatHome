@@ -365,10 +365,15 @@ void MainWindow::goToPage(int page)
 }
 
 bool MainWindow::showFile(const QString &path, int page, bool reportErrors,
-                          bool preserveRasterPreviews, bool forceReload)
+                          bool preserveRasterPreviews, bool forceReload,
+                          const QVector<int> &newToOldPages)
 {
-    if (!preserveRasterPreviews)
-        clearPageRenderCaches();
+    if (!preserveRasterPreviews) {
+        if (newToOldPages.isEmpty())
+            clearPageRenderCaches();
+        else
+            m_view->invalidatePageRenders();
+    }
     std::unique_ptr<PdfEditor> replacement;
     PdfEditor *document = m_editor.get();
     if (forceReload || !document || document->filePath() != path) {
@@ -390,6 +395,28 @@ bool MainWindow::showFile(const QString &path, int page, bool reportErrors,
             QMessageBox::warning(this, "Error", document->lastError());
         }
         return false;
+    }
+
+    if (!newToOldPages.isEmpty()) {
+        const int oldCount = m_thumbnails->model()->rowCount();
+        QSet<int> seen;
+        bool valid = newToOldPages.size() == pageCount;
+        for (int oldPage : newToOldPages) {
+            if (oldPage < -1 || oldPage >= oldCount
+                || (oldPage >= 0 && seen.contains(oldPage))) {
+                valid = false;
+                break;
+            }
+            if (oldPage >= 0)
+                seen.insert(oldPage);
+        }
+        if (!valid) {
+            const QString error = QStringLiteral("Invalid thumbnail page mapping.");
+            qWarning().noquote() << error;
+            if (reportErrors)
+                QMessageBox::warning(this, "Error", error);
+            return false;
+        }
     }
 
     const auto knownSizes = m_pageSizeCache.constFind(path);
@@ -415,7 +442,7 @@ bool MainWindow::showFile(const QString &path, int page, bool reportErrors,
     m_formFieldPagesFailed.clear();
     m_view->clearFormFieldOverlays();
     m_view->setDocument(m_document, preserveRasterPreviews, pageSizes);
-    m_thumbnails->setDocument(m_document);
+    m_thumbnails->setDocument(m_document, newToOldPages);
     m_search->setDocument(m_document, m_password);
     m_bookmarks->setDocument(m_document);
     replacement.reset();
@@ -1005,7 +1032,8 @@ bool MainWindow::save()
 
 bool MainWindow::refreshAfterEdit(int page, const QList<int> &reselect,
                                   const QVector<QSizeF> &pageSizes,
-                                  bool preserveRasterPreviews)
+                                  bool preserveRasterPreviews,
+                                  const QVector<int> &newToOldPages)
 {
     EditOperationGuard operation(this);
 
@@ -1028,7 +1056,7 @@ bool MainWindow::refreshAfterEdit(int page, const QList<int> &reselect,
     if (!pageSizes.isEmpty())
         m_pageSizeCache.insert(newPath, pageSizes);
 
-    if (!showFile(newPath, page, true, preserveRasterPreviews)) {
+    if (!showFile(newPath, page, true, preserveRasterPreviews, false, newToOldPages)) {
         QFile::remove(newPath);
         showFile(m_history.current(), page, false);
         updateActions();

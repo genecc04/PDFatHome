@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QHash>
+#include <QCache>
 #include <QObject>
 #include <QString>
 #include <QThreadPool>
@@ -46,5 +46,5 @@ private:
     quint64 m_generation = 0;
     bool m_running = false;
     int m_wanted = -1;
-    QHash<int, Entry> m_cache;
+    QCache<int, Entry> m_cache;
 };

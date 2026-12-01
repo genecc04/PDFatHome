@@ -504,8 +504,18 @@ void MainWindow::deleteSelectedPages()
             sizes.remove(pages.at(i));
     }
 
+    QVector<int> newToOldPages;
+    newToOldPages.reserve(pageCount - pages.size());
+    int removed = 0;
+    for (int oldPage = 0; oldPage < pageCount; ++oldPage) {
+        if (removed < pages.size() && pages.at(removed) == oldPage)
+            ++removed;
+        else
+            newToOldPages.append(oldPage);
+    }
+
     const int landing = qMin(pages.first(), pageCount - pages.size() - 1);
-    if (refreshAfterEdit(landing, {}, sizes))
+    if (refreshAfterEdit(landing, {}, sizes, false, newToOldPages))
         statusBar()->showMessage(QString("Deleted %1 page(s)").arg(pages.size()), 3000);
 }
 
@@ -526,7 +536,13 @@ void MainWindow::movePage(int from, int to)
     QVector<QSizeF> sizes = m_view->pageSizes();
     if (from >= 0 && from < sizes.size() && to >= 0 && to < sizes.size())
         sizes.move(from, to);
-    refreshAfterEdit(to, {}, sizes);
+    QVector<int> newToOldPages;
+    const int pageCount = m_thumbnails->model()->rowCount();
+    newToOldPages.reserve(pageCount);
+    for (int i = 0; i < pageCount; ++i)
+        newToOldPages.append(i);
+    newToOldPages.move(from, to);
+    refreshAfterEdit(to, {}, sizes, false, newToOldPages);
 }
 
 void MainWindow::extractPages()
@@ -673,7 +689,21 @@ void MainWindow::insertPages()
         return;
     }
 
-    refreshAfterEdit(after);
+    const int newPageCount = m_document->pageCount();
+    if (newPageCount < pageCount) {
+        QMessageBox::warning(this, "Insert failed", m_editor->lastError().isEmpty()
+                                 ? QStringLiteral("Could not read the updated page count.")
+                                 : m_editor->lastError());
+        reopenEditor(m_history.current());
+        updateActions();
+        return;
+    }
+    const int inserted = newPageCount - pageCount;
+    QVector<int> newToOldPages;
+    newToOldPages.reserve(newPageCount);
+    for (int i = 0; i < newPageCount; ++i)
+        newToOldPages.append(i < after ? i : (i < after + inserted ? -1 : i - inserted));
+    refreshAfterEdit(after, {}, {}, false, newToOldPages);
 }
 
 void MainWindow::highlightText()

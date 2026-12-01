@@ -40,9 +40,9 @@ ThumbnailPane::ThumbnailPane(QWidget *parent)
     });
 }
 
-void ThumbnailPane::setDocument(PdfEditor *document)
+void ThumbnailPane::setDocument(PdfEditor *document, const QVector<int> &newToOldPages)
 {
-    m_model->setDocument(document);
+    m_model->setDocument(document, newToOldPages);
     QTimer::singleShot(0, this, &ThumbnailPane::updateVisiblePageRange);
 }
 

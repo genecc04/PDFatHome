@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QIcon>
+#include <QLoggingCategory>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QStandardPaths>
@@ -109,6 +110,9 @@ void installCrashRecording()
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+#ifdef NDEBUG
+    QLoggingCategory::setFilterRules(QStringLiteral("*.debug=false"));
+#endif
     app.setOrganizationName("PdfApp");
     app.setApplicationName("PdfApp");
     app.setApplicationDisplayName("PDF@home");

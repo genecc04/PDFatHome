@@ -17,7 +17,7 @@ class ThumbnailPane : public QListView
 public:
     explicit ThumbnailPane(QWidget *parent = nullptr);
 
-    void setDocument(PdfEditor *document);
+    void setDocument(PdfEditor *document, const QVector<int> &newToOldPages = {});
     void invalidatePageRenders(const QList<int> &changedPages = {});
     void setRenderSource(const DocumentSource &source);
     void setCurrentPage(int page);

@@ -25,6 +25,7 @@ thread_local std::unique_ptr<Worker> t_worker;
 ReconstructionController::ReconstructionController(QObject *parent)
     : QObject(parent)
     , m_tessdataPath(QCoreApplication::applicationDirPath() + QStringLiteral("/tessdata"))
+    , m_cache(kMaxCachedPages)
 {
     m_pool.setMaxThreadCount(1);
     m_pool.setThreadPriority(QThread::LowPriority);
@@ -57,9 +58,9 @@ void ReconstructionController::requestPage(int page)
     if (page < 0)
         return;
 
-    const auto cached = m_cache.constFind(page);
-    if (cached != m_cache.cend()) {
-        emit pageReady(page, cached->page, cached->source, cached->note);
+    if (const Entry *cached = m_cache.object(page)) {
+        const Entry entry = *cached;
+        emit pageReady(page, entry.page, entry.source, entry.note);
         return;
     }
 
@@ -127,15 +128,12 @@ void ReconstructionController::finish(
                 m_wanted = -1;
             emit failed(page, result->note);
         } else {
-            if (m_cache.size() >= kMaxCachedPages)
-                m_cache.clear();
-
             Entry entry;
             entry.page = std::make_shared<const Reconstruction::ReconstructedPage>(
                 std::move(result->page));
             entry.source = int(result->source);
             entry.note = result->note;
-            m_cache.insert(page, entry);
+            m_cache.insert(page, new Entry(entry));
             emit pageReady(page, entry.page, entry.source, entry.note);
         }
     }

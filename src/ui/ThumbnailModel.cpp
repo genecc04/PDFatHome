@@ -10,6 +10,7 @@
 #include <QMimeData>
 #include <QLoggingCategory>
 #include <QTimer>
+#include <utility>
 
 namespace {
 Q_LOGGING_CATEGORY(lcThumbnailCache, "pdfapp.cache.thumbnails")
@@ -54,6 +55,7 @@ ThumbnailModel::ThumbnailModel(QObject *parent)
     , m_cache(kThumbnailCacheKilobytes)
 {
     m_renderPool.setMaxThreadCount(1);
+    m_renderPool.setExpiryTimeout(10 * 60 * 1000);
     m_renderPool.setThreadPriority(QThread::LowPriority);
 
     m_renderTimer = new QTimer(this);
@@ -69,12 +71,37 @@ ThumbnailModel::~ThumbnailModel()
     m_renderPool.waitForDone();
 }
 
-void ThumbnailModel::setDocument(PdfEditor *document)
+void ThumbnailModel::setDocument(PdfEditor *document, const QVector<int> &newToOldPages)
 {
     beginResetModel();
+    QList<QPair<int, QPixmap *>> retained;
+    if (!newToOldPages.isEmpty()) {
+        QVector<int> oldToNew(m_pageCount, -1);
+        for (int page = 0; page < newToOldPages.size(); ++page) {
+            const int oldPage = newToOldPages.at(page);
+            if (oldPage >= 0 && oldPage < oldToNew.size())
+                oldToNew[oldPage] = page;
+        }
+        for (int oldPage : m_cache.keys()) {
+            if (oldPage < 0 || oldPage >= oldToNew.size() || oldToNew.at(oldPage) < 0)
+                continue;
+            QPixmap *pixmap = m_cache.take(oldPage);
+            if (pixmap->isNull()) {
+                delete pixmap;
+                continue;
+            }
+            retained.append(qMakePair(oldToNew.at(oldPage), pixmap));
+        }
+    }
     m_document = document;
     m_pageCount = m_document ? qMax(0, m_document->pageCount()) : 0;
     m_cache.clear();
+    for (const auto &item : std::as_const(retained)) {
+        const QPixmap *pixmap = item.second;
+        const int cost = qMax(1, int((qint64(pixmap->width()) * pixmap->height() * 4 + 1023)
+                                     / 1024));
+        m_cache.insert(item.first, item.second, cost);
+    }
     invalidateRenders();
     endResetModel();
 }

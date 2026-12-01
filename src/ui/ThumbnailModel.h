@@ -24,7 +24,7 @@ public:
 
     explicit ThumbnailModel(QObject *parent = nullptr);
 
-    void setDocument(PdfEditor *document);
+    void setDocument(PdfEditor *document, const QVector<int> &newToOldPages = {});
     void setDevicePixelRatio(qreal ratio);
     void invalidatePageRenders(const QList<int> &changedPages = {});
     void setVisiblePageRange(int first, int last, int priorityPage);

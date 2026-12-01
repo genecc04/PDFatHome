@@ -100,7 +100,8 @@ private:
     void beginESignaturePlacement(const QImage &image);
     void goToPage(int page);
     bool showFile(const QString &path, int page, bool reportErrors = true,
-                  bool preserveRasterPreviews = false, bool forceReload = false);
+                  bool preserveRasterPreviews = false, bool forceReload = false,
+                  const QVector<int> &newToOldPages = {});
     void clearPageRenderCaches();
     void addRecentFile(const QString &path);
     void setDocumentPassword();
@@ -132,7 +133,8 @@ private:
     void deleteImageStamp(int page, const QString &id);
     bool refreshAfterEdit(int page, const QList<int> &reselect = {},
                           const QVector<QSizeF> &pageSizes = {},
-                          bool preserveRasterPreviews = false);
+                          bool preserveRasterPreviews = false,
+                          const QVector<int> &newToOldPages = {});
     bool refreshAfterPageEdit(const QList<int> &changedPages, int page);
     QList<int> targetPages() const;
     void placeStrokes(const QVector<PageView::Stroke> &strokes);

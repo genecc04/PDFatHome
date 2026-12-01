@@ -349,6 +349,7 @@ PageView::PageView(QWidget *parent)
     , m_sharedRasterBudgetKilobytes(kSharedPageRasterCacheKilobytes)
 {
     m_renderPool.setMaxThreadCount(1);
+    m_renderPool.setExpiryTimeout(10 * 60 * 1000);
     m_reconstruction = new ReconstructionOverlay(this);
     setFocusPolicy(Qt::StrongFocus);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
