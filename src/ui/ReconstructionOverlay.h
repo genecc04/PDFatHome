@@ -28,6 +28,7 @@ struct ReconstructionEdit
     int page = -1;
     Reconstruction::TextParagraph paragraph;
     QRectF region;
+    QVector<QRectF> originalUnderlineAreas;
     double firstBaselineY = 0.0;
     bool fromTextLayer = false;
     bool isNew = false;
@@ -175,6 +176,7 @@ private:
     int m_editPage = -1;
     int m_editSource = 0;
     Reconstruction::TextParagraph m_edited;
+    QVector<QRectF> m_originalUnderlineAreas;
     QRectF m_region;
     double m_baseline = 0.0;
     double m_editScale = 0.0;

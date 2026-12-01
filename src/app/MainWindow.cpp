@@ -441,24 +441,6 @@ void MainWindow::removeDocumentPassword()
         : "No password will be set.", 8000);
 }
 
-bool MainWindow::openWorkingCopy(const QString &source, int page)
-{
-    QString working = source;
-    if (m_tempDir.isValid()) {
-        const QString copy = m_tempDir.filePath(QString("state-%1.pdf").arg(++m_editCount));
-        if (QFile::copy(source, copy))
-            working = copy;
-    }
-
-    m_history.reset(working);
-    const bool shown = showFile(working, page);
-    if (!shown)
-        return shown;
-
-    refreshFormFieldOverlays();
-    return shown;
-}
-
 bool MainWindow::refreshFormFieldOverlays(int firstPage, int lastPage)
 {
     if (!m_editor || !m_document)

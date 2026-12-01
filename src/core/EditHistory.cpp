@@ -105,3 +105,12 @@ void EditHistory::markSaved()
 {
     m_saved = m_index;
 }
+
+void EditHistory::replaceStates(const QStringList &paths)
+{
+    Q_ASSERT(paths.size() == m_states.size());
+    m_states = paths;
+    m_sizes.clear();
+    for (const QString &path : m_states)
+        m_sizes.append(QFileInfo(path).size());
+}

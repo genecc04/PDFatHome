@@ -350,6 +350,7 @@ public:
         QRectF eraseArea;
         QColor fillColor;
         bool removeOriginalText = false;
+        QVector<QRectF> originalUnderlineAreas;
         QVector<TextSpan> spans;
     };
 

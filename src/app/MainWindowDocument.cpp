@@ -562,6 +562,81 @@ void MainWindow::dropEvent(QDropEvent *event)
 
 // saving, editing
 
+bool MainWindow::prepareHistoryForSave(const QString &target, QStringList *paths,
+                                       QStringList *created)
+{
+    *paths = m_history.states();
+    const bool passwordChanged = m_passwordChange != PasswordChange::None;
+    for (QString &path : *paths) {
+        const bool overwritten = !target.isEmpty() && QFileInfo(path) == QFileInfo(target);
+        if (!passwordChanged && !overwritten)
+            continue;
+        if (!m_tempDir.isValid()) {
+            QMessageBox::warning(this, "Save failed",
+                                 "Could not create temporary files for undo history.");
+            removeSnapshots(*created);
+            return false;
+        }
+
+        const QString copy = m_tempDir.filePath(QString("state-%1.pdf").arg(++m_editCount));
+        created->append(copy);
+        QString error;
+        if (passwordChanged) {
+            PdfEditor snapshot;
+            if (!snapshot.open(path, m_password)
+                || !snapshot.saveAs(copy, false, saveEncryption(), m_newPassword)) {
+                error = snapshot.lastError().isEmpty()
+                            ? QStringLiteral("Could not write a history snapshot.")
+                            : snapshot.lastError();
+            } else {
+                PdfEditor check;
+                const QString password = m_passwordChange == PasswordChange::Set
+                                             ? m_newPassword : QString();
+                if (!check.open(copy, password)) {
+                    error = check.lastError().isEmpty()
+                                ? QStringLiteral("Could not reopen a history snapshot.")
+                                : check.lastError();
+                }
+            }
+        } else {
+            QFile snapshot(path);
+            if (!snapshot.copy(copy)) {
+                error = snapshot.errorString().isEmpty()
+                            ? QStringLiteral("Could not copy a history snapshot.")
+                            : snapshot.errorString();
+            }
+        }
+        if (!error.isEmpty()) {
+            removeSnapshots(*created);
+            QMessageBox::warning(this, "Save failed",
+                                 "Could not preserve undo history:\n\n" + error);
+            return false;
+        }
+        path = copy;
+    }
+    return true;
+}
+
+void MainWindow::installSavedHistory(const QStringList &paths, int page, bool reopen)
+{
+    const QStringList previous = m_history.states();
+    m_history.replaceStates(paths);
+    m_history.markSaved();
+    if (reopen) {
+        if (showFile(m_history.current(), page))
+            refreshFormFieldOverlays();
+        else
+            QMessageBox::warning(this, "Save",
+                                 "The file was saved, but its working copy could not be reopened.");
+    }
+    QStringList replaced;
+    for (int i = 0; i < previous.size(); ++i) {
+        if (previous.at(i) != paths.at(i))
+            replaced.append(previous.at(i));
+    }
+    removeSnapshots(replaced);
+}
+
 bool MainWindow::saveAs()
 {
     // Saving writes the waiting reconstruct edits and leaves reconstruct mode.
@@ -586,9 +661,14 @@ bool MainWindow::saveAs()
     const int page = m_view->currentPage();
     const bool passwordChanged = m_passwordChange != PasswordChange::None;
     EditOperationGuard operation(this);
+    QStringList historyPaths;
+    QStringList created;
+    if (!prepareHistoryForSave(QString(), &historyPaths, &created))
+        return false;
     PdfEditor saver;
     if (!saver.open(m_history.current(), m_password)
         || !saver.saveAs(dest, true, saveEncryption(), m_newPassword)) {
+        removeSnapshots(created);
         QMessageBox::warning(this, "Save failed", saver.lastError());
         return false;
     }
@@ -603,12 +683,7 @@ bool MainWindow::saveAs()
     m_currentPath = QFileInfo(dest).absoluteFilePath();
     m_displayName = QFileInfo(dest).fileName();
     addRecentFile(m_currentPath);
-    if (passwordChanged) {
-        removeSnapshots(m_history.states());
-        openWorkingCopy(m_currentPath, page);
-    } else {
-        m_history.markSaved();
-    }
+    installSavedHistory(historyPaths, page, passwordChanged);
 
     updateActions();
     updateTitle();
@@ -986,11 +1061,18 @@ bool MainWindow::save()
     const int page = m_view->currentPage();
 
     EditOperationGuard operation(this);
+    QStringList historyPaths;
+    QStringList created;
+    if (!prepareHistoryForSave(target, &historyPaths, &created)) {
+        QFile::remove(tmp);
+        return false;
+    }
     {
         PdfEditor saver;
         if (!saver.open(m_history.current(), m_password)
             || !saver.saveAs(tmp, true, saveEncryption(), m_newPassword)) {
             QFile::remove(tmp);
+            removeSnapshots(created);
             QMessageBox::warning(this, "Save failed", saver.lastError());
             return false;
         }
@@ -1007,6 +1089,7 @@ bool MainWindow::save()
     QString replacementMessage;
     if (!replaceFile(tmp, target, &replacementMessage)) {
         QFile::remove(tmp);
+        removeSnapshots(created);
         showFile(m_history.current(), page, false);
         updateActions();
         QMessageBox::warning(this, "Save failed", replacementMessage);
@@ -1020,8 +1103,7 @@ bool MainWindow::save()
     m_passwordChange = PasswordChange::None;
     m_newPassword.clear();
 
-    removeSnapshots(m_history.states());
-    openWorkingCopy(target, page);
+    installSavedHistory(historyPaths, page, true);
     updateActions();
     updateTitle();
     statusBar()->showMessage(

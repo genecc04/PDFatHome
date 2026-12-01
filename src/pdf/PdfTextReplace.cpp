@@ -108,6 +108,10 @@ QByteArray buildContent(const fz_matrix &inverse,
         out += colorOps(item.fillColor, "rg");
         out += polygon(inverse, item.eraseArea.adjusted(-1.0, -1.0, 1.0, 1.0));
         out += "f\n";
+        for (const QRectF &area : item.originalUnderlineAreas) {
+            out += polygon(inverse, area);
+            out += "f\n";
+        }
     }
 
     QVector<PdfEditor::TextSpan> spans;
@@ -217,6 +221,7 @@ bool PdfEditor::replaceTexts(int pageIndex, const QVector<TextReplacement> &item
     }
 
     std::vector<fz_rect> redactRects;
+    std::vector<fz_rect> underlineRects;
     for (const TextReplacement &item : items) {
         if (!item.removeOriginalText)
             continue;
@@ -225,6 +230,13 @@ bool PdfEditor::replaceTexts(int pageIndex, const QVector<TextReplacement> &item
         redactRects.push_back(fz_make_rect(
             float(area.left()), float(area.top() + inset),
             float(area.right()), float(area.bottom() - inset)));
+        for (const QRectF &underline : item.originalUnderlineAreas) {
+            if (underline.isValid() && !underline.isEmpty()) {
+                underlineRects.push_back(fz_make_rect(
+                    float(underline.left()), float(underline.top()),
+                    float(underline.right()), float(underline.bottom())));
+            }
+        }
     }
 
     pdf_page *page = nullptr;
@@ -246,7 +258,7 @@ bool PdfEditor::replaceTexts(int pageIndex, const QVector<TextReplacement> &item
 
     fz_try(m_ctx)
     {
-        if (!redactRects.empty()) {
+        if (!redactRects.empty() || !underlineRects.empty()) {
             page = pdf_load_page(m_ctx, m_doc, pageIndex);
             const fz_rect pageBounds = fz_bound_page(m_ctx, &page->super);
             bool marked = false;
@@ -269,6 +281,27 @@ bool PdfEditor::replaceTexts(int pageIndex, const QVector<TextReplacement> &item
                 options.image_method = PDF_REDACT_IMAGE_NONE;
                 options.line_art = PDF_REDACT_LINE_ART_NONE;
                 options.text = PDF_REDACT_TEXT_REMOVE;
+                pdf_redact_page(m_ctx, m_doc, page, &options);
+            }
+            marked = false;
+            for (const fz_rect &rect : underlineRects) {
+                const fz_rect target = fz_intersect_rect(rect, pageBounds);
+                if (fz_is_empty_rect(target))
+                    continue;
+                annot = pdf_create_annot(m_ctx, page, PDF_ANNOT_REDACT);
+                pdf_set_annot_rect(m_ctx, annot, target);
+                pdf_update_annot(m_ctx, annot);
+                pdf_drop_annot(m_ctx, annot);
+                annot = nullptr;
+                marked = true;
+            }
+            if (marked) {
+                pdf_redact_options options = {};
+                options.black_boxes = 0;
+                options.image_method = PDF_REDACT_IMAGE_NONE;
+                // Leave longer rules and other graphics that extend beyond the underline.
+                options.line_art = PDF_REDACT_LINE_ART_REMOVE_IF_COVERED;
+                options.text = PDF_REDACT_TEXT_NONE;
                 pdf_redact_page(m_ctx, m_doc, page, &options);
             }
             fz_drop_page(m_ctx, &page->super);

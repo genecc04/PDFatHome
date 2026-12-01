@@ -109,7 +109,9 @@ private:
     bool isDocumentModified() const;
     bool isPasswordProtected() const;
     PdfEditor::Encryption saveEncryption() const;
-    bool openWorkingCopy(const QString &source, int page);
+    bool prepareHistoryForSave(const QString &target, QStringList *paths,
+                               QStringList *created);
+    void installSavedHistory(const QStringList &paths, int page, bool reopen);
     void updateRecentMenu();
     QString initialDialogDirectory() const;
     void showAbout();

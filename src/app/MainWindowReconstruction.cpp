@@ -172,6 +172,7 @@ void MainWindow::applyReconstruction()
             replacement.fillColor = edit.fromTextLayer ? QColor()
                                                        : edit.paragraph.backgroundColor;
             replacement.removeOriginalText = edit.fromTextLayer;
+            replacement.originalUnderlineAreas = edit.originalUnderlineAreas;
         }
 
         for (const Reconstruction::PlacedSpan &piece : placed) {

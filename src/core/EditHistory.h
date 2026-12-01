@@ -27,6 +27,7 @@ public:
     QString peekUndo() const;
     QString peekRedo() const;
     void markSaved();
+    void replaceStates(const QStringList &paths);
 
 private:
     QStringList m_states;

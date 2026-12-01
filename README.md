@@ -17,6 +17,9 @@ web links embedded in a PDF in your default browser after you confirm.
 **Page editing**
 - Rotate, reorder, extract, insert, or delete pages; undo and redo edits
 - Save changes or a copy, and create a losslessly optimized PDF
+- Undo and redo remain available after saving until the document is closed or another
+  document is opened, subject to the 20-step and 1 GB history limits; at least one
+  undo step is kept even if it exceeds the size limit
 - Redact selected content in a separate copy
 - Export pages as PNG or SVG
 
@@ -123,7 +126,8 @@ You can also show or hide it from the View menu; saved window layouts are restor
   character (Cyrillic, Greek, CJK...) is replaced with "?".
 - On a scanned page, reconstruct mode covers the old text with a flat color estimated
   from the scan, which can look patchy over photos or gradients. On pages with their
-  own text, only the old letters are removed.
+  own text, the old letters and detected underlines are removed. Underlines are
+  inferred from the page image, so unusual underlines or nearby artwork can be affected.
 - OCR uses English language data only, and its accuracy depends on the scan.
 - Scanned PDFs still have no text to select, copy, or search. OCR runs only in
   reconstruct mode, to find regions you can edit; it does not make the rest of the page

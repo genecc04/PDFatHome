@@ -46,6 +46,36 @@ bool sameBounds(const QRectF &a, const QRectF &b)
         && qAbs(a.right() - b.right()) < 0.5 && qAbs(a.bottom() - b.bottom()) < 0.5;
 }
 
+QVector<QRectF> underlineAreas(const Reconstruction::ReconstructedPage &page,
+                               const Reconstruction::TextParagraph &paragraph)
+{
+    QVector<QRectF> areas;
+    for (const Reconstruction::LineRef &ref : paragraph.lines) {
+        const Reconstruction::TextLine &line = Reconstruction::lineAt(page, ref);
+        QRectF current;
+        for (const Reconstruction::TextWord &word : line.words) {
+            if (!word.underlined) {
+                if (!current.isEmpty())
+                    areas.append(current);
+                current = QRectF();
+                continue;
+            }
+            const double size = word.fontSize > 0.0f
+                                    ? word.fontSize : qMax(1.0, double(paragraph.fontSize));
+            const double baseline = Reconstruction::baselineYAt(line, word);
+            // Allow for stroke width and small differences between glyph and underline bounds.
+            const QRectF area(word.bounds.left() - size * 0.2,
+                              baseline - size * 0.3,
+                              word.bounds.width() + size * 0.4,
+                              size * 0.8);
+            current = current.isEmpty() ? area : current.united(area);
+        }
+        if (!current.isEmpty())
+            areas.append(current);
+    }
+    return areas;
+}
+
 class MoveHandle : public QWidget
 {
 public:
@@ -247,6 +277,8 @@ void ReconstructionOverlay::paint(QPainter &painter, int page, const QRect &targ
     if (m_editor && m_editPage == page && !m_newText) {
         painter.fillRect(m_view->pageToViewport(target, m_edited.bounds),
                          m_edited.backgroundColor);
+        for (const QRectF &area : std::as_const(m_originalUnderlineAreas))
+            painter.fillRect(m_view->pageToViewport(target, area), m_edited.backgroundColor);
     }
 
     drawPending(painter, page, target);
@@ -311,9 +343,13 @@ bool ReconstructionOverlay::drawEdit(QPainter &painter, PendingReconstructionEdi
 {
     const ReconstructionEdit &edit = pending.edit;
 
-    if (!edit.isNew)
+    if (!edit.isNew) {
         painter.fillRect(m_view->pageToViewport(target, edit.paragraph.bounds),
                          edit.paragraph.backgroundColor);
+        for (const QRectF &area : edit.originalUnderlineAreas)
+            painter.fillRect(m_view->pageToViewport(target, area),
+                             edit.paragraph.backgroundColor);
+    }
 
     if (isDeletion(edit))
         return false;
@@ -545,6 +581,7 @@ void ReconstructionOverlay::startEdit(int index)
         return;
 
     m_edited = m_result->paragraphs.at(index);
+    m_originalUnderlineAreas = underlineAreas(*m_result, m_edited);
     m_editPage = m_page;
     m_editSource = m_source;
     m_region = Reconstruction::editRegion(*m_result, m_edited);
@@ -562,6 +599,7 @@ void ReconstructionOverlay::startEditPending(int pendingIndex)
 
     const PendingReconstructionEdit &pending = m_pending.at(pendingIndex);
     m_edited = pending.edit.paragraph;
+    m_originalUnderlineAreas = pending.edit.originalUnderlineAreas;
     m_editPage = pending.edit.page;
     m_editSource = int(pending.edit.fromTextLayer ? Reconstruction::PageSource::TextLayer
                                                   : Reconstruction::PageSource::Ocr);
@@ -596,6 +634,7 @@ void ReconstructionOverlay::startNewText(int page, const QRectF &rect)
     }
 
     m_edited = paragraph;
+    m_originalUnderlineAreas.clear();
     m_editPage = page;
     m_editSource = int(Reconstruction::PageSource::TextLayer);
     m_region = rect;
@@ -932,6 +971,7 @@ void ReconstructionOverlay::commitEdit()
                          + Reconstruction::firstBaselineOffset(m_editor->document()) / m_editScale;
     }
     edit.region = m_region.translated(m_offset);
+    edit.originalUnderlineAreas = m_originalUnderlineAreas;
     edit.firstBaselineY = m_baseline + m_offset.y();
     edit.fromTextLayer = (m_editSource == int(Reconstruction::PageSource::TextLayer));
     edit.isNew = m_newText;
@@ -1130,6 +1170,7 @@ void ReconstructionOverlay::deleteEdit()
     edit.paragraph.runs.clear();
     edit.paragraph.text.clear();
     edit.region = m_region;
+    edit.originalUnderlineAreas = m_originalUnderlineAreas;
     edit.firstBaselineY = m_baseline;
     edit.fromTextLayer = (m_editSource == int(Reconstruction::PageSource::TextLayer));
     edit.isNew = false;
