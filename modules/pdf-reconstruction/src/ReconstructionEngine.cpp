@@ -2,6 +2,7 @@
 #include "reconstruction/AppearanceEstimator.h"
 #include "reconstruction/FontClassifier.h"
 #include "reconstruction/ParagraphGrouper.h"
+#include "OcrRenderSize.h"
 
 #include <QByteArray>
 #include <QDir>
@@ -143,8 +144,8 @@ ReconstructedPage ReconstructionEngine::reconstructPage(
         return page;
 
     // Refuse absurd sizes instead of exhausting memory inside Tesseract.
-    constexpr int kMaxSide = 20000;
-    if (image.width() > kMaxSide || image.height() > kMaxSide)
+    if (image.width() > Detail::kMaxOcrSide || image.height() > Detail::kMaxOcrSide
+        || qint64(image.width()) * image.height() > Detail::kMaxOcrPixels)
         return page;
 
     const QImage rgb = (image.format() == QImage::Format_RGB888)

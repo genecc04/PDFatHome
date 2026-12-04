@@ -129,7 +129,10 @@ when no tool is active, unless you opened it yourself from the View menu.
   from the scan, which can look patchy over photos or gradients. On pages with their
   own text, the old letters and detected underlines are removed. Underlines are
   inferred from the page image, so unusual underlines or nearby artwork can be affected.
-- OCR uses English language data only, and its accuracy depends on the scan.
+- OCR uses English language data only, and its accuracy depends on the scan. To
+  limit memory use, OCR renders are capped at 6,000 pixels on the longest side
+  and 24 megapixels total; very large pages may therefore be processed below
+  300 DPI.
 - Scanned PDFs still have no text to select, copy, or search. OCR runs only in
   reconstruct mode, to find regions you can edit; it does not make the rest of the page
   searchable.

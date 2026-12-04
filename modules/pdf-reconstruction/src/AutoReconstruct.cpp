@@ -1,7 +1,7 @@
 #include "reconstruction/AutoReconstruct.h"
+#include "OcrRenderSize.h"
 
 #include <QChar>
-#include <QList>
 #include <QtGlobal>
 
 namespace Reconstruction {
@@ -30,8 +30,15 @@ bool hasUsableText(const ReconstructedPage &page,
     for (const TextBlock &block : page.blocks) {
         for (const TextLine &line : block.lines) {
             for (const TextWord &word : line.words) {
-                const QList<uint> chars = word.text.toUcs4();
-                for (const uint ch : chars) {
+                for (qsizetype i = 0; i < word.text.size(); ++i) {
+                    uint ch = word.text.at(i).unicode();
+                    if (QChar::isHighSurrogate(ch) && i + 1 < word.text.size()) {
+                        const uint low = word.text.at(i + 1).unicode();
+                        if (QChar::isLowSurrogate(low)) {
+                            ch = QChar::surrogateToUcs4(ch, low);
+                            ++i;
+                        }
+                    }
                     ++total;
                     if (isReadable(ch))
                         ++readable;
@@ -85,20 +92,19 @@ AutoResult reconstructPageAuto(PageProvider &provider,
     if (pageSize.isEmpty())
         return fallBack(error.isEmpty() ? QStringLiteral("Could not read the page size.") : error);
 
+    if (options.ocrDpi <= 0 || options.maxOcrSide <= 0 || options.maxOcrPixels <= 0)
+        return fallBack(QStringLiteral("OCR render limits must be positive."));
+
     if (!engine.isInitialized()) {
         QString initError;
         if (!engine.initialize(options.tessdataPath, options.language, &initError))
             return fallBack(initError);
     }
 
-    // Aim for ocrDpi, but never exceed the size cap.
-    double scale = options.ocrDpi / 72.0;
-    const double longest = qMax(pageSize.width(), pageSize.height()) * scale;
-    if (longest > options.maxOcrSide)
-        scale *= options.maxOcrSide / longest;
-
-    const QSize renderSize(qMax(1, qRound(pageSize.width() * scale)),
-                           qMax(1, qRound(pageSize.height() * scale)));
+    const QSize renderSize = Detail::ocrRenderSize(
+        pageSize, options.ocrDpi, options.maxOcrSide, options.maxOcrPixels);
+    if (renderSize.isEmpty())
+        return fallBack(QStringLiteral("Could not calculate a safe OCR render size."));
 
     const QImage image = provider.renderPage(pageIndex, renderSize, &error);
     if (image.isNull())

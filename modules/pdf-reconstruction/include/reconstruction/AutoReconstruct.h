@@ -3,7 +3,6 @@
 #include "ReconstructedPage.h"
 #include "ReconstructionEngine.h"
 
-#include <QImage>
 #include <QSize>
 #include <QSizeF>
 #include <QString>
@@ -39,9 +38,10 @@ struct AutoOptions
     // characters (broken font map, bad hidden OCR) is rejected in favor of OCR.
     double minReadableRatio = 0.85;
 
-    // OCR render resolution, and a cap on the longest side in pixels.
+    // OCR render resolution, with limits on the longest side and total pixels.
     int ocrDpi = 300;
     int maxOcrSide = 6000;
+    qint64 maxOcrPixels = 24000000;
 
     // Used only if OCR is needed; the engine is initialized on first use.
     QString tessdataPath;
