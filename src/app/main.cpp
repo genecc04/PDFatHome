@@ -117,7 +117,11 @@ int main(int argc, char *argv[])
     app.setApplicationName("PdfApp");
     app.setApplicationDisplayName("PDF@home");
     app.setApplicationVersion(QStringLiteral(APP_VERSION));
-    app.setWindowIcon(QIcon(QStringLiteral(":/icons/pdfappicon.png")));
+    // Pre-scaled sizes keep the taskbar and title-bar icons sharp instead of Qt downscaling one image.
+    QIcon appIcon;
+    for (const int size : {16, 24, 32, 48, 64, 128, 256})
+        appIcon.addFile(QStringLiteral(":/icons/pdfappicon%1.png").arg(size), QSize(size, size));
+    app.setWindowIcon(appIcon);
 
     installCrashRecording();
 

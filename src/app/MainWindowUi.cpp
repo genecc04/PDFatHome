@@ -130,6 +130,12 @@ void MainWindow::setupViewer()
     m_view->setZoomMode(PageView::ZoomMode::FitToWidth);
     setCentralWidget(m_view);
 
+    m_pageCountLabel = new QLabel(this);
+    m_pageCountLabel->setMinimumWidth(m_pageCountLabel->fontMetrics().horizontalAdvance(
+                                          QStringLiteral("Page 9999 of 9999")) + 12);
+    statusBar()->addPermanentWidget(m_pageCountLabel);
+    m_pageCountLabel->setVisible(false);
+
     m_zoomLabel = new QLabel(this);
     m_zoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_zoomLabel->setMinimumWidth(
@@ -578,12 +584,6 @@ void MainWindow::setupToolbar()
     nextAction->setIcon(QIcon(":/icons/next.png"));
     nextAction->setToolTip("Next page");
 
-    m_pageBox = new QSpinBox(this);
-    m_pageBox->setRange(0, 0);
-    toolbar->addWidget(m_pageBox);
-    m_pageCountLabel = new QLabel(" / 0 ", this);
-    toolbar->addWidget(m_pageCountLabel);
-
     toolbar->addSeparator();
 
     // Zoom
@@ -619,12 +619,9 @@ void MainWindow::setupToolbar()
     connect(nextAction, &QAction::triggered, this, [this]() {
         goToPage(m_view->currentPage() + 1);
     });
-    connect(m_pageBox, &QSpinBox::valueChanged, this, [this](int value) {
-        goToPage(value - 1);
-    });
     connect(m_view, &PageView::currentPageChanged, this, [this](int page) {
-        QSignalBlocker blocker(m_pageBox);
-        m_pageBox->setValue(page + 1);
+        m_pageCountLabel->setText(
+            QStringLiteral("Page %1 of %2").arg(page + 1).arg(m_pageTotal));
     });
     connect(zoomInAction, &QAction::triggered, this, [this]() {
         m_view->setZoomFactor(m_view->zoomFactor() * 1.25);
@@ -1177,8 +1174,22 @@ void MainWindow::setupToolsPane()
         m_viewMenu->insertAction(viewActions.value(2), m_toolsDock->toggleViewAction());
     }
 
+    // Only a pane opened by selecting a tool closes itself again when no tool is active.
+    const auto openedByTool = std::make_shared<bool>(false);
+    const auto showForTool = [this, openedByTool]() {
+        if (!m_toolsDock->isVisible()) {
+            m_toolsDock->show();
+            *openedByTool = true;
+        }
+    };
+    connect(m_toolsDock, &QDockWidget::visibilityChanged, this,
+            [openedByTool](bool visible) {
+                if (!visible)
+                    *openedByTool = false;
+            });
+
     const auto updatePane = [this, stack, overlay, textGroup, textBoxSection,
-                             reconstructSection]() {
+                             reconstructSection, openedByTool, showForTool]() {
         const bool reconstructing = m_reconstructAction->isChecked();
 
         int page = kToolsPageNone;
@@ -1197,7 +1208,9 @@ void MainWindow::setupToolsPane()
         const int previousPage = stack->currentIndex();
         stack->setCurrentIndex(page);
         if (page != kToolsPageNone && page != previousPage)
-            m_toolsDock->show();
+            showForTool();
+        else if (page == kToolsPageNone && *openedByTool)
+            m_toolsDock->hide();
         reconstructSection->setVisible(reconstructing);
         textBoxSection->setVisible(!reconstructing);
 
@@ -1210,10 +1223,10 @@ void MainWindow::setupToolsPane()
 
     for (QAction *action : { m_addTextAction, m_drawAction, m_redactAction,
                              m_reconstructAction, m_esignAction }) {
-        connect(action, &QAction::toggled, this, [this, updatePane](bool on) {
+        connect(action, &QAction::toggled, this, [updatePane, showForTool](bool on) {
             updatePane();
             if (on)
-                m_toolsDock->show();
+                showForTool();
         });
     }
     connect(m_esignAction, &QAction::toggled, this, [this](bool on) {

@@ -58,6 +58,8 @@ MainWindow::MainWindow(QWidget *parent)
     QSettings settings;
     restoreGeometry(settings.value("window/geometry").toByteArray());
     restoreState(settings.value("window/state").toByteArray(), 2);
+    // The Tools pane opens when a tool is selected, so it always starts collapsed.
+    m_toolsDock->hide();
 }
 
 MainWindow::~MainWindow()

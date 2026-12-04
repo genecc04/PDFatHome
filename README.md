@@ -93,8 +93,8 @@ diagnostic log stored in your user profile are not part of the installation. See
 | Finish editing a text box | Ctrl+Enter |
 | Bold / italic / underline while editing text | Ctrl+B / Ctrl+I / Ctrl+U |
 
-The Tools panel starts hidden on a fresh install and opens when you select a tool.
-You can also show or hide it from the View menu; saved window layouts are restored.
+The Tools panel always starts hidden and opens when you select a tool. It closes again
+when no tool is active, unless you opened it yourself from the View menu.
 | Nudge text in reconstruct mode (Shift for bigger steps) | Alt + arrow keys |
 
 ## Known limitations
@@ -111,10 +111,11 @@ You can also show or hide it from the View menu; saved window layouts are restor
 - **Digital signatures use an RSA certificate in a PFX/P12 file.** The app can create
   a password-protected self-signed certificate for convenience (minimum 12-character
   password), but recipients may see signatures made with it as untrusted until they trust
-  that certificate. Keep the `.p12` file and password safe. The app does not provide a
-  trusted timestamp or a certificate trust assessment. Trust is determined by the PDF
-  reader and the recipient's certificate store. Editing or rewriting a signed PDF can
-  invalidate its signature.
+  that certificate. Certificate dialogs and signed PDF saves start in Documents, or
+  the last folder chosen for each. Keep the `.p12` file and password safe. The app does
+  not provide a trusted timestamp or a certificate trust assessment. Trust is determined
+  by the PDF reader and the recipient's certificate store. Editing or rewriting a signed
+  PDF can invalidate its signature.
 - Use **View > Verify digital signatures** to check signature integrity and detect
   changes since signing. PDF@home does not verify certificate trust chains; use a trusted
   PDF reader for that assessment.
@@ -192,6 +193,10 @@ the Releases page. Keep the tag and the `VERSION` in `CMakeLists.txt` in sync; t
 version shown in **Help > About** comes from `CMakeLists.txt`. The workflow also builds
 `PDFhome.msix` and keeps it as a workflow artifact for upload to Partner Center; it is
 not attached to the Release.
+
+The application icon is embedded in the executable; the installer uses
+`resources/pdfappicon.ico`, and MSIX uses the images in `packaging/msix/Assets`.
+These assets are derived from the `pdf@home-Appicon*` artwork in `resources`.
 
 To build a ZIP locally instead:
 

@@ -219,6 +219,7 @@ jobs:
         run: |
           $dist = "dist\PDFhome"
           New-Item -ItemType Directory -Force $dist | Out-Null
+          # The build embeds the Windows and Qt application icons in the executable.
           Copy-Item "build\Release\$env:APP_EXE" $dist
 
           # windeployqt copies the Qt DLLs and plugins the exe needs next to it.
@@ -279,6 +280,7 @@ jobs:
           # The vc_redist installer is for Inno; the MSIX uses the VCLibs dependency instead
           Remove-Item "$stage\vc_redist*.exe" -ErrorAction SilentlyContinue
 
+          # MSIX tiles and Store logo are separate from the icon embedded in the exe.
           Copy-Item packaging\msix\Assets "$stage\Assets" -Recurse
 
           # Tag v1.1.0 becomes 1.1.0.0 (four parts; the Store needs the last to be 0)

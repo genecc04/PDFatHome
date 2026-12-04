@@ -57,6 +57,7 @@ try {
     }
     New-Item -ItemType Directory -Path $stagePath | Out-Null
 
+    # The executable already contains the Windows and Qt application icons.
     $stagedExe = Join-Path $stagePath "PDF@home.exe"
     Copy-Item $builtExe $stagedExe
     & $qtDeploy --release --compiler-runtime --no-translations --dir $stagePath $stagedExe

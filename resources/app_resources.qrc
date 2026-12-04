@@ -1,6 +1,13 @@
 <RCC>
     <qresource prefix="/icons">
-        <file alias="pdfappicon.png">pdfappiconhd.png</file>
+        <file alias="pdfappicon.png">pdf@home-Appiconk300x300.png</file>
+        <file alias="pdfappicon16.png">pdfappicon16.png</file>
+        <file alias="pdfappicon24.png">pdfappicon24.png</file>
+        <file alias="pdfappicon32.png">pdfappicon.png</file>
+        <file alias="pdfappicon48.png">pdfappicon48.png</file>
+        <file alias="pdfappicon64.png">pdfappicon64.png</file>
+        <file alias="pdfappicon128.png">pdfappicon128.png</file>
+        <file alias="pdfappicon256.png">pdfappiconhd.png</file>
         <file alias="loading64.png">loading64.png</file>
         <file alias="next.png">icons/next.png</file>
         <file alias="previous.png">icons/previous.png</file>

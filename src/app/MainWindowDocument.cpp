@@ -46,6 +46,26 @@ struct MainWindow::DocumentLoadResult
 namespace {
 
     constexpr int kMaxRecentFiles = 8;
+    constexpr auto kCertificateDirectory = "signing/certificateDirectory";
+    constexpr auto kSignedPdfDirectory = "signing/signedPdfDirectory";
+
+    QString signingDialogDirectory(const char *setting)
+    {
+        const QString savedDirectory = QSettings().value(setting).toString();
+        if (!savedDirectory.isEmpty() && QDir(savedDirectory).exists())
+            return savedDirectory;
+
+        const QString documents =
+            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        if (!documents.isEmpty() && QDir(documents).exists())
+            return documents;
+        return QDir::homePath();
+    }
+
+    void rememberSigningDirectory(const char *setting, const QString &path)
+    {
+        QSettings().setValue(setting, QFileInfo(path).absolutePath());
+    }
 
     QString droppedPdf(const QMimeData *mime)
     {
@@ -451,11 +471,11 @@ bool MainWindow::showFile(const QString &path, int page, bool reportErrors,
     m_thumbnails->setRenderSource({ path, m_password });
     updateReconstructionSource({ path, m_password });
 
-    {
-        QSignalBlocker blocker(m_pageBox);
-        m_pageBox->setRange(pageCount > 0 ? 1 : 0, pageCount);
-        m_pageCountLabel->setText(QString(" / %1 ").arg(pageCount));
-    }
+    m_pageTotal = pageCount;
+    m_pageCountLabel->setVisible(pageCount > 0);
+    m_pageCountLabel->setText(QStringLiteral("Page %1 of %2")
+                                  .arg(qBound(0, page, qMax(0, pageCount - 1)) + 1)
+                                  .arg(pageCount));
     if (pageCount <= 0) {
         return true;
     }
@@ -871,7 +891,9 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
         confirmation.fill(QChar(0));
 
         pfxPath = QFileDialog::getSaveFileName(
-            this, "Save signing certificate", "PDFhome-signing-certificate.p12",
+            this, "Save signing certificate",
+            QDir(signingDialogDirectory(kCertificateDirectory))
+                .filePath("PDFhome-signing-certificate.p12"),
             "PKCS#12 certificates (*.p12)");
         if (pfxPath.isEmpty()) {
             pfxPassword.fill(QChar(0));
@@ -879,6 +901,7 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
         }
         if (QFileInfo(pfxPath).suffix().isEmpty())
             pfxPath += ".p12";
+        rememberSigningDirectory(kCertificateDirectory, pfxPath);
 
         QString certificateError;
         if (!PdfEditor::createSelfSignedCertificate(
@@ -900,10 +923,11 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
                   "used to sign this PDF.");
     } else if (chosenButton == useCertificateButton) {
         pfxPath = QFileDialog::getOpenFileName(
-            this, "Choose signing certificate", QString(),
+            this, "Choose signing certificate", signingDialogDirectory(kCertificateDirectory),
             "PKCS#12 certificates (*.pfx *.p12)");
         if (pfxPath.isEmpty())
             return;
+        rememberSigningDirectory(kCertificateDirectory, pfxPath);
 
         bool passwordAccepted = false;
         pfxPassword = QInputDialog::getText(
@@ -917,14 +941,15 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
         return;
     }
 
-    const QString defaultName =
-        QFileInfo(m_currentPath).completeBaseName() + "-signed.pdf";
+    const QString defaultName = QDir(signingDialogDirectory(kSignedPdfDirectory)).filePath(
+        QFileInfo(m_currentPath).completeBaseName() + "-signed.pdf");
     const QString dest = QFileDialog::getSaveFileName(
         this, "Save signed PDF copy", defaultName, "PDF files (*.pdf)");
     if (dest.isEmpty()) {
         pfxPassword.fill(QChar(0));
         return;
     }
+    rememberSigningDirectory(kSignedPdfDirectory, dest);
 
     if (QFileInfo(dest) == QFileInfo(m_currentPath)
         || QFileInfo(dest) == QFileInfo(m_history.current())) {

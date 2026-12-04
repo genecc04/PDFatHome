@@ -21,6 +21,7 @@ The application may create temporary working files while loading, editing, or si
 PDF@home stores certain application data locally, including:
 
 - Recent-file history, which contains paths to recently opened PDF files.
+- The last folders chosen for signing certificates and signed PDF copies.
 - Window size, position, and layout preferences.
 - Electronic signature images that the user chooses to save for reuse.
 - Temporary working files and other short-lived data needed to perform document operations.

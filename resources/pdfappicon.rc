@@ -1,2 +1,2 @@
-#define IDI_ICON1 101
-IDI_ICON1 ICON "pdfappicon.ico"
+#define IDI_PDFHOME_ICON 101
+IDI_PDFHOME_ICON ICON "pdfappicon.ico"

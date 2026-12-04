@@ -133,9 +133,9 @@ tools.
 ## Project files and assets
 
 The project's own source code is licensed under the GNU AGPL v3.0; see
-`LICENSE`. The application icon artwork (`resources/pdfappicon.png` and
-`resources/pdfappicon.ico`) is project artwork supplied by the maintainer and
-is not identified here as third-party material.
+`LICENSE`. The application icon artwork (including the `pdf@home-Appicon*` sources in
+`resources` and their Windows and MSIX derivatives) is project artwork supplied
+by the maintainer and is not identified here as third-party material.
 
 ## Before publishing or releasing
 

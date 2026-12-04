@@ -172,8 +172,8 @@ private:
 
     PdfEditor *m_document = nullptr;
     PageView *m_view = nullptr;
-    QSpinBox *m_pageBox = nullptr;
     QLabel *m_pageCountLabel = nullptr;
+    int m_pageTotal = 0;
     QLabel *m_zoomLabel = nullptr;
     ThumbnailPane *m_thumbnails = nullptr;
     QDockWidget *m_pagesDock = nullptr;
