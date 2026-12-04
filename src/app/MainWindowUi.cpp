@@ -17,6 +17,9 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QDesktopServices>
+#include <QFrame>
+#include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLabel>
@@ -36,9 +39,12 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScreen>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTimer>
 #include <QToolBar>
 #include <QToolButton>
 #include <QUrl>
@@ -136,16 +142,77 @@ void MainWindow::setupViewer()
     statusBar()->addPermanentWidget(m_pageCountLabel);
     m_pageCountLabel->setVisible(false);
 
-    m_zoomLabel = new QLabel(this);
-    m_zoomLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    m_zoomLabel->setMinimumWidth(
-        m_zoomLabel->fontMetrics().horizontalAdvance(QStringLiteral("Zoom: 400%")) + 12);
-    statusBar()->addPermanentWidget(m_zoomLabel);
-    m_zoomLabel->setVisible(false);
+    m_zoomButton = new QToolButton(this);
+    m_zoomButton->setAutoRaise(true);
+    m_zoomButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_zoomButton->setToolTip(QStringLiteral("Click to adjust zoom"));
+    m_zoomButton->setMinimumWidth(
+        m_zoomButton->fontMetrics().horizontalAdvance(QStringLiteral("Zoom: 400%")) + 12);
+    statusBar()->addPermanentWidget(m_zoomButton);
+    m_zoomButton->setVisible(false);
+
+    m_zoomPopup = new QFrame(this, Qt::Tool | Qt::FramelessWindowHint);
+    m_zoomPopup->setObjectName(QStringLiteral("zoomPopup"));
+    m_zoomPopup->setAttribute(Qt::WA_ShowWithoutActivating);
+    m_zoomPopup->setAttribute(Qt::WA_TranslucentBackground);
+    m_zoomPopup->setStyleSheet(QStringLiteral(
+        "QFrame#zoomPopup { background-color: #2d323a;"
+        " border: 1px solid #737b87; border-radius: 8px; }"
+        "QFrame#zoomPopup QSlider::groove:horizontal {"
+        " height: 4px; background: #77818e; border-radius: 2px; }"
+        "QFrame#zoomPopup QSlider::sub-page:horizontal {"
+        " background: #438cf5; border-radius: 2px; }"
+        "QFrame#zoomPopup QSlider::add-page:horizontal {"
+        " background: #525b67; border-radius: 2px; }"
+        "QFrame#zoomPopup QSlider::handle:horizontal {"
+        " background: #f3f6fb; border: 2px solid #2878e8; width: 12px;"
+        " height: 12px; margin: -5px 0; border-radius: 7px; }"));
+    auto *zoomPopupLayout = new QHBoxLayout(m_zoomPopup);
+    zoomPopupLayout->setContentsMargins(5, 3, 5, 3);
+
+    m_zoomSlider = new QSlider(Qt::Horizontal, m_zoomPopup);
+    m_zoomSlider->setRange(10, 400);
+    m_zoomSlider->setSingleStep(1);
+    m_zoomSlider->setPageStep(10);
+    m_zoomSlider->setFixedWidth(145);
+    m_zoomSlider->setTracking(true);
+    m_zoomSlider->setToolTip(QStringLiteral("Adjust zoom"));
+    zoomPopupLayout->addWidget(m_zoomSlider);
+    m_zoomPopup->hide();
+
+    m_zoomHideTimer = new QTimer(this);
+    m_zoomHideTimer->setSingleShot(true);
+    m_zoomHideTimer->setInterval(3000);
+    connect(m_zoomHideTimer, &QTimer::timeout, this, [this]() {
+        m_zoomPopup->hide();
+    });
+    connect(m_zoomButton, &QToolButton::clicked, this, [this]() {
+        showZoomPopup();
+    });
+    connect(m_zoomSlider, &QSlider::valueChanged, this, [this](int value) {
+        m_view->setZoomFactor(value / 100.0);
+        showZoomPopup();
+    });
+    connect(m_view, &PageView::zoomInteraction, this, &MainWindow::showZoomPopup);
     connect(m_view, &PageView::zoomChanged, this, [this](double factor) {
-        m_zoomLabel->setVisible(factor > 0.0);
-        if (factor > 0.0)
-            m_zoomLabel->setText(QStringLiteral("Zoom: %1%").arg(qRound(factor * 100.0)));
+        if (factor <= 0.0) {
+            m_zoomHideTimer->stop();
+            m_zoomPopup->hide();
+            m_zoomButton->setVisible(false);
+            return;
+        }
+
+        m_zoomButton->setText(QStringLiteral("Zoom: %1%").arg(qRound(factor * 100.0)));
+        m_zoomButton->setVisible(true);
+        const QSignalBlocker blocker(m_zoomSlider);
+        const int minimumZoom = qRound(m_view->minimumZoomFactor() * 100.0);
+        const int maximumZoom = qRound(m_view->maximumZoomFactor() * 100.0);
+        m_zoomSlider->setRange(minimumZoom, maximumZoom);
+        m_zoomSlider->setToolTip(
+            QStringLiteral("Adjust zoom from %1% to %2%")
+                .arg(minimumZoom)
+                .arg(maximumZoom));
+        m_zoomSlider->setValue(qRound(factor * 100.0));
     });
 
     connect(m_view, &PageView::textPlaced, this, &MainWindow::placeText);
@@ -315,6 +382,42 @@ void MainWindow::setupViewer()
                 "Windows could not open the link in your default browser.");
         }
     });
+}
+
+void MainWindow::showZoomPopup()
+{
+    if (m_zoomButton->isHidden())
+        return;
+
+    if (!m_zoomPopup->isVisible()) {
+        m_zoomPopup->adjustSize();
+        const QPoint buttonPosition = m_zoomButton->mapToGlobal(QPoint(0, 0));
+        QPoint popupPosition(
+            buttonPosition.x() + (m_zoomButton->width() - m_zoomPopup->width()) / 2,
+            buttonPosition.y() - m_zoomPopup->height() - 6);
+
+        QScreen *screen = QGuiApplication::screenAt(
+            m_zoomButton->mapToGlobal(m_zoomButton->rect().center()));
+        if (!screen)
+            screen = QGuiApplication::primaryScreen();
+        if (screen) {
+            const QRect available = screen->availableGeometry();
+            if (popupPosition.y() < available.top())
+                popupPosition.setY(buttonPosition.y() + m_zoomButton->height() + 6);
+            popupPosition.setX(qBound(
+                available.left(), popupPosition.x(),
+                available.right() - m_zoomPopup->width() + 1));
+            popupPosition.setY(qBound(
+                available.top(), popupPosition.y(),
+                available.bottom() - m_zoomPopup->height() + 1));
+        }
+
+        m_zoomPopup->move(popupPosition);
+        m_zoomPopup->show();
+        m_zoomPopup->raise();
+    }
+
+    m_zoomHideTimer->start();
 }
 
 void MainWindow::setupThumbnailPane()
@@ -625,15 +728,19 @@ void MainWindow::setupToolbar()
     });
     connect(zoomInAction, &QAction::triggered, this, [this]() {
         m_view->setZoomFactor(m_view->zoomFactor() * 1.25);
+        showZoomPopup();
     });
     connect(zoomOutAction, &QAction::triggered, this, [this]() {
         m_view->setZoomFactor(m_view->zoomFactor() / 1.25);
+        showZoomPopup();
     });
     connect(fitWidthAction, &QAction::triggered, this, [this]() {
         m_view->setZoomMode(PageView::ZoomMode::FitToWidth);
+        showZoomPopup();
     });
     connect(fitPageAction, &QAction::triggered, this, [this]() {
         m_view->setZoomMode(PageView::ZoomMode::FitInView);
+        showZoomPopup();
     });
 }
 

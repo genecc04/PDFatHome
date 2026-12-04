@@ -57,6 +57,7 @@ Q_LOGGING_CATEGORY(lcPageRasterCache, "pdfapp.cache.pages")
 constexpr int kMargin = 12;
 constexpr int kSpacing = 12;
 constexpr int kZoomUpdateIntervalMs = 75;
+constexpr int kZoomSettleIntervalMs = 250;
 constexpr double kMinZoom = 0.1;
 constexpr double kMaxZoom = 4.0;
 constexpr int kMaxPendingPageRenders = 4;
@@ -375,6 +376,17 @@ PageView::PageView(QWidget *parent)
     m_zoomTimer->setInterval(kZoomUpdateIntervalMs);
     connect(m_zoomTimer, &QTimer::timeout, this, [this]() {
         setZoomFactor(m_pendingZoomFactor);
+        emit zoomInteraction();
+    });
+
+    m_zoomSettleTimer = new QTimer(this);
+    m_zoomSettleTimer->setSingleShot(true);
+    m_zoomSettleTimer->setInterval(kZoomSettleIntervalMs);
+    connect(m_zoomSettleTimer, &QTimer::timeout, this, [this]() {
+        discardQueuedPageRenders();
+        for (RasterStore *store : rasterStores())
+            store->failed.clear();
+        viewport()->update();
     });
 
     m_loadingSprite.load(QStringLiteral(":/icons/loading64.png"));
@@ -708,11 +720,22 @@ void PageView::setZoomFactor(double factor)
     m_customZoom = qBound(fitPageZoomFactor(), factor, kMaxZoom);
     m_zoomMode = ZoomMode::Custom;
     recalculateLayout(true);
+    m_zoomSettleTimer->start();
 }
 
 double PageView::zoomFactor() const
 {
     return m_scale / (logicalDpiX() / 72.0);
+}
+
+double PageView::minimumZoomFactor() const
+{
+    return fitPageZoomFactor();
+}
+
+double PageView::maximumZoomFactor() const
+{
+    return kMaxZoom;
 }
 
 double PageView::fitPageZoomFactor() const
@@ -993,15 +1016,28 @@ void PageView::enforcePageRasterBudget()
             int page;
             int distance;
             int store;
+            bool current;
             RasterKey key;
+        };
+        const qreal dpr = devicePixelRatioF();
+        const auto isCurrentSize = [this, dpr](const RasterKey &key) {
+            if (key.page < 0 || key.page >= m_pageRects.size())
+                return false;
+            const QSize size = m_pageRects.at(key.page).size();
+            return (key.width == size.width() && key.height == size.height())
+                   || (key.width == qMax(1, qRound(size.width() * dpr))
+                       && key.height == qMax(1, qRound(size.height() * dpr)));
         };
         const std::array<RasterStore *, 3> stores = rasterStores();
         QVector<Entry> entries;
         for (int store = 0; store < int(stores.size()); ++store) {
             for (const RasterKey &key : stores[store]->cache.keys())
-                entries.append({ key.page, distanceFromVisible(key.page), store, key });
+                entries.append({ key.page, distanceFromVisible(key.page), store,
+                                 isCurrentSize(key), key });
         }
         std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+            if (a.current != b.current)
+                return !a.current;
             if (a.distance != b.distance)
                 return a.distance > b.distance;
             if (a.page != b.page)

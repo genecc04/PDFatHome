@@ -109,6 +109,8 @@ public:
     ZoomMode zoomMode() const { return m_zoomMode; }
     void setZoomFactor(double factor);
     double zoomFactor() const;
+    double minimumZoomFactor() const;
+    double maximumZoomFactor() const;
 
     void setTextToolActive(bool active);
     void setTextStyle(const TextStyle &style);
@@ -174,6 +176,7 @@ public:
 signals:
     void currentPageChanged(int page);
     void zoomChanged(double factor);
+    void zoomInteraction();
     void visiblePageRangeChanged(int firstPage, int lastPage);
     void textPlaced(int page, const QRectF &boxPoints,
                     const PdfEditor::TextBoxContent &content);
@@ -392,6 +395,7 @@ private:
     SearchResultModel *m_search = nullptr;
     QPushButton *m_emptyStateOpenButton = nullptr;
     QTimer *m_zoomTimer = nullptr;
+    QTimer *m_zoomSettleTimer = nullptr;
     QPixmap m_loadingSprite;
     QTimer *m_loadingTimer = nullptr;
     bool m_loading = false;

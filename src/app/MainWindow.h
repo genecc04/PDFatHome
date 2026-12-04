@@ -23,7 +23,10 @@ class QLabel;
 class QListWidget;
 class QComboBox;
 class QMenu;
+class QFrame;
+class QSlider;
 class QSpinBox;
+class QTimer;
 class QToolButton;
 class BookmarkPane;
 class ColorMenuButton;
@@ -60,6 +63,7 @@ private:
 
     // setup
     void setupViewer();
+    void showZoomPopup();
     void setupThumbnailPane();
     void setupSearchPane();
     void setupBookmarkPane();
@@ -174,7 +178,10 @@ private:
     PageView *m_view = nullptr;
     QLabel *m_pageCountLabel = nullptr;
     int m_pageTotal = 0;
-    QLabel *m_zoomLabel = nullptr;
+    QToolButton *m_zoomButton = nullptr;
+    QSlider *m_zoomSlider = nullptr;
+    QFrame *m_zoomPopup = nullptr;
+    QTimer *m_zoomHideTimer = nullptr;
     ThumbnailPane *m_thumbnails = nullptr;
     QDockWidget *m_pagesDock = nullptr;
     SearchPane *m_search = nullptr;
