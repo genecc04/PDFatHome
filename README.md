@@ -17,74 +17,25 @@ web links embedded in a PDF in your default browser after you confirm.
 **Page editing**
 - Rotate, reorder, extract, insert, or delete pages; undo and redo edits
 - Save changes or a copy, and create a losslessly optimized PDF
-- Undo and redo remain available after saving until the document is closed or another
-  document is opened, subject to the 20-step and 1 GB history limits; at least one
-  undo step is kept even if it exceeds the size limit
+- Undo and redo stay available after saving (up to 20 steps or 1 GB)
 - Redact selected content in a separate copy
 - Export pages as PNG or SVG
 
 **Editing existing text**
-- Reconstruct mode outlines the text on the current page, using the page's own text or
-  OCR (Tesseract) on scanned pages; click a region to change its wording, font, size,
-  color, or position
-- Edits wait as a preview until you choose Apply reconstruction (or save), which writes
-  them into the PDF as real, selectable text and leaves the mode; Undo steps back
-  through the waiting edits
+- Reconstruct mode lets you change the wording, font, size, color, or position of page
+  text, using OCR (Tesseract) on scanned pages
+- Edits stay a preview until you apply them or save
 
 **Marking up and filling out**
 - Fill PDF forms; add and edit text, highlights, drawings, and images
-- Create interactive text fields, checkboxes, dropdowns, list boxes, radio buttons, and
-  signature fields with
-  the Form field tool: choose a type, then click to place it or drag to size it. Text fields,
-  checkboxes, dropdowns, list boxes, and signature fields are named automatically. In Select
-  mode, drag a field or its corners to move or resize it, right-click to rename it,
-  or press Delete to remove it. Select a field to change its name and dimensions
-  (in PDF points) in the Tools pane. Text fields also have font and color controls;
-  checkboxes have mark (check, cross, or shade) and color controls. Choose Apply options
-  to save the changes. Shift-click fields to add or remove them from the selection.
-  For fields of the same type, change the dimensions or style properties to apply to all;
-  mixed values are shown as "Mixed", and unchanged properties stay as they are.
-  Names and choice options are edited individually. Mixed-type selections can be deleted
-  together but do not have bulk options. A bulk edit clears the selection after applying.
-  For a checkbox with an unsupported mark, choose a mark explicitly when applying a color.
-  Reset form still resets the entire document.
-  For a dropdown, add, rename, remove, and reorder options and choose an optional default
-  in the Tools pane. Renaming an option preserves its PDF export value. A default is also
-  selected initially when the field is empty; removing the current option clears the value
-  after confirmation.
-  List boxes use the same option controls and can allow single or multiple selections.
-  One optional default can be set. When filling, click options to select them, press Enter
-  or click outside to apply, Escape to cancel, and Delete to clear the selection.
-  Changing to single selection or removing selected options asks for confirmation if
-  selections would be lost.
-  For radio buttons, enter or select a group name and enter an option name before placing
-  each button. Buttons with the same group name are linked, even across pages, so only
-  one can be selected. Select a button to rename its group or option, adjust its size,
-  or choose a group default in the Tools pane. A default is initially selected when the
-  group has no current selection. Deleting a selected or default option requires confirmation;
-  deleting the last option removes its group. Option names identify buttons in the
-  Tools pane; add separate text next to the circles for visible labels.
-  To repair a distorted radio appearance in an older PDF@home file, click each affected
-  button while filling the form, restore the desired selection, and save the PDF.
-  Turn the tool off to fill fields. Click a signature field to open the E-sign Tools pane,
-  then type, draw, upload, or select a saved mark. The selected field is outlined; use
-  Cancel field selection to return to placing a free-standing mark. Right-click a
-  signature field and choose E-sign or Digital signature to sign with a certificate.
-  A visual mark is an image, not a digital signature, and does not protect the PDF.
-  A visually marked field is hidden from other PDF readers to keep the mark visible;
-  use PDF@home to replace the mark or add a certificate signature. Certificate signing
-  replaces the visual mark with a certificate appearance and saves a separate signed copy.
-  Use Reset form in the Form field Tools pane or Edit menu to restore editable fields
-  throughout the document to their defaults, including removing visual signature marks.
-  Read-only, locked, and unsupported fields are skipped and reported. Reset is unavailable
-  for digitally signed documents, XFA forms, and calculated forms; the reset can be undone.
-  Imported linked fields, fields with actions, and imported list boxes are not reset.
-- Create visual E-signatures by typing, drawing, or uploading; saved signatures are
-  listed in the Tools pane, where you click one to place it or right-click to rename or
-  delete it (they are stored locally)
+- Create form fields (text, checkbox, dropdown, list box, radio button, signature) with the
+  Form field tool; move, resize, rename, and style them in Select mode
+- Edit several fields of the same type at once; Reset form restores defaults
+- Dropdowns and list boxes: editable options, optional default, single or multiple selection
+- Radio buttons: linked by group name, even across pages
+- Sign with a visual E-signature (type, draw, upload) or a certificate (digital signature)
 - Move, resize, crop, or delete added images and signatures
-- Tool options (font and size, pen and highlighter settings, image crop and delete,
-  the list of marked redaction areas) are in the Tools pane on the right
+- Tool options are in the Tools pane on the right
 
 **Security**
 - Set or remove AES-256 passwords; digitally sign with an RSA certificate
@@ -145,62 +96,43 @@ when no tool is active, unless you opened it yourself from the View menu.
 
 ## Known limitations
 
-- **Some PDF form field types may not be supported.** The app supports built-in text
-  fields, checkboxes, radio buttons, combo boxes and list boxes. Fields that are read-only
-  cannot be edited.
-- Form creation and layout editing support text fields, checkboxes, dropdowns, list boxes, and
-  radio groups and signature fields created by PDF@home. Standalone unsigned imported
-  signature fields can be filled, but linked fields and fields with actions or locks
-  cannot. Imported signature fields cannot be structurally edited. Imported radio groups remain fillable but cannot
-  be structurally edited. List box creation and structural editing are limited to
-  list boxes created by PDF@home; list boxes with field actions, calculations, or links
-  cannot be filled with the new list editor. Styling linked fields, renaming or deleting other linked or
-  calculated fields, and editing XFA forms are not supported. Renaming a field does
-  not update scripts that refer to its old name.
-- Editing dropdown options is limited to standalone, non-editable, unsorted dropdowns.
-  Linked or calculated dropdowns and options with empty or duplicate export values are
-  not supported for option editing.
-- List boxes may not work correctly in other PDF readers or editors. In Microsoft Edge's
-  Adobe-powered viewer, a changed selection can be saved while the old highlight remains
-  visible; use PDF@home to fill list boxes when the displayed selection matters.
-- Signature fields may not work in all PDF readers or editors. A visual E-sign hides the
-  field in other readers while leaving the mark visible; it is not a digital signature.
-- **White-out only covers.** The text under it is still in the file, so search and
-  copy still find it. Don't use it to hide anything sensitive.
+- **Some PDF form field types may not be supported.** Read-only fields cannot be edited.
+- Creating and editing the layout of form fields works only on fields created by
+  PDF@home. Imported text fields, checkboxes, and dropdowns can be filled; imported
+  signature fields, radio groups, and list boxes can be filled but not structurally edited.
+  Linked fields, fields with actions or calculations, and XFA forms are not supported.
+  Renaming a field does not update scripts that refer to its old name.
+- Dropdown options can be edited only on standalone, non-editable, unsorted dropdowns with
+  unique, non-empty export values.
+- List boxes may not work correctly in other PDF readers. In Microsoft Edge's PDF viewer,
+  a changed selection can be saved while the old highlight remains visible.
+- Signature fields may not work in all PDF readers. A visual E-sign hides the field in
+  other readers while leaving the mark visible; it is not a digital signature.
+- **White-out only covers.** The text under it is still in the file and can be searched
+  and copied. Don't use it to hide anything sensitive.
 - **Redaction applies only to marked page content in the new copy.** It does not scrub
-  metadata, attachments, bookmarks, form values, or unmarked content. The original
-  remains unchanged. Inspect the output and verify that sensitive content is gone
+  metadata, attachments, bookmarks, form values, or unmarked content. Check the output
   before sharing it.
-- **Digital signatures use an RSA certificate in a PFX/P12 file.** The app can create
-  a password-protected self-signed certificate for convenience (minimum 12-character
-  password), but recipients may see signatures made with it as untrusted until they trust
-  that certificate. Certificate dialogs and signed PDF saves start in Documents, or
-  the last folder chosen for each. Keep the `.p12` file and password safe. The app does
-  not provide a trusted timestamp or a certificate trust assessment. Trust is determined
-  by the PDF reader and the recipient's certificate store. Editing or rewriting a signed
-  PDF can invalidate its signature.
-- Use **View > Verify digital signatures** to check signature integrity and detect
-  changes since signing. PDF@home does not verify certificate trust chains; use a trusted
-  PDF reader for that assessment.
-- Text boxes you add use only the standard PDF fonts Helvetica, Times, and Courier for
-  cross-viewer compatibility. Text written by reconstruct mode uses the PDF's own font
-  when it is installed on your computer as a plain TrueType font that allows embedding
-  (Windows only); otherwise it falls back to the matching standard font.
-- Form-field font options are limited to Helvetica, Times, and Courier. Styling a field
-  replaces its existing font or checkbox appearance with the selected standard style.
-- Reconstruct mode writes text in the Windows-1252 character set only. Any other
-  character (Cyrillic, Greek, CJK...) is replaced with "?".
-- On a scanned page, reconstruct mode covers the old text with a flat color estimated
-  from the scan, which can look patchy over photos or gradients. On pages with their
-  own text, the old letters and detected underlines are removed. Underlines are
-  inferred from the page image, so unusual underlines or nearby artwork can be affected.
-- OCR uses English language data only, and its accuracy depends on the scan. To
-  limit memory use, OCR renders are capped at 6,000 pixels on the longest side
-  and 24 megapixels total; very large pages may therefore be processed below
-  300 DPI.
-- Scanned PDFs still have no text to select, copy, or search. OCR runs only in
-  reconstruct mode, to find regions you can edit; it does not make the rest of the page
-  searchable.
+- **Digital signatures use an RSA certificate in a PFX/P12 file.** A self-signed
+  certificate (minimum 12-character password) can be created in the app, but recipients may
+  see it as untrusted. Keep the `.p12` file and password safe. There is no trusted
+  timestamp or trust-chain check, and editing a signed PDF can invalidate its signature.
+- Use **View > Verify digital signatures** to check integrity and detect changes since
+  signing. Use a trusted PDF reader to assess certificate trust.
+- Text boxes and form fields use only Helvetica, Times, and Courier. Styling a field
+  replaces its existing font or checkbox appearance. Reconstruct mode uses the PDF's own
+  font if it is installed as an embeddable TrueType font (Windows only), otherwise the
+  matching standard font.
+- Reconstruct mode writes Windows-1252 characters only; others (Cyrillic, Greek, CJK...)
+  become "?".
+- On scanned pages, reconstruct mode covers old text with a flat color estimated from the
+  scan, which can look patchy over photos or gradients. On pages with their own text, the
+  old letters and underlines are removed; unusual underlines or nearby artwork can be
+  affected.
+- OCR supports English only, and accuracy depends on the scan. Very large pages may be
+  processed below 300 DPI.
+- Scanned PDFs still have no selectable or searchable text; OCR runs only in reconstruct
+  mode.
 - Inserting pages from a password-protected PDF is not supported.
 - When a page is deleted, bookmarks to it keep their titles and children but lose
   their destinations. Bookmarks to retained pages continue to follow those pages.
