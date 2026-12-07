@@ -138,6 +138,10 @@ void MainWindow::updateTitle()
 
 void MainWindow::updateActions()
 {
+    if (m_signatureFieldPage >= 0 && m_signatureFieldHistory != m_history.current()) {
+        clearSignatureFieldTarget();
+        statusBar()->showMessage("The document changed. Select the signature field again.", 8000);
+    }
     const bool signedDocument = m_editor && m_editor->hasDigitalSignatures();
     const bool editable = (m_editor != nullptr) && !m_viewOnly && !m_documentLoadPending
                           && !m_documentOperationPending && !signedDocument;
@@ -156,6 +160,11 @@ void MainWindow::updateActions()
     m_insertAction->setEnabled(editable);
     m_highlightAction->setEnabled(editable);
     m_addTextAction->setEnabled(editable);
+    m_addFormFieldAction->setEnabled(editable);
+    m_resetFormAction->setEnabled(editable);
+    if ((!m_editor || m_viewOnly || m_documentLoadPending || signedDocument)
+        && m_addFormFieldAction->isChecked())
+        m_addFormFieldAction->setChecked(false);
     if ((!m_editor || m_documentLoadPending) && m_addTextAction->isChecked())
         m_addTextAction->setChecked(false);
     m_rotateLeftAction->setEnabled(editable);
@@ -464,6 +473,8 @@ bool MainWindow::refreshFormFieldOverlays(int firstPage, int lastPage)
     const int keepFirstPage = qMax(0, firstPage - prefetchPages);
     const int keepLastPage = qMin(pageCount - 1, lastPage + prefetchPages);
     QSet<int> pagesToKeep;
+    for (const PageView::FormFieldSelection &selection : m_view->selectedFormFields())
+        pagesToKeep.insert(selection.page);
 
     for (int pageIndex = keepFirstPage; pageIndex <= keepLastPage; ++pageIndex) {
         pagesToKeep.insert(pageIndex);
@@ -500,18 +511,38 @@ bool MainWindow::refreshFormFieldOverlays(int firstPage, int lastPage)
             case PdfEditor::FormFieldType::ListBox:
                 viewField.type = PageView::FormField::Type::ListBox;
                 break;
+            case PdfEditor::FormFieldType::Signature:
+                viewField.type = PageView::FormField::Type::Signature;
+                break;
             case PdfEditor::FormFieldType::None:
                 continue;
             }
             viewField.bounds = editorField.bounds;
+            viewField.editBounds = editorField.editBounds;
+            viewField.fontSize = editorField.fontSize;
+            viewField.fontFamily = editorField.fontFamily;
+            viewField.color = editorField.color;
+            viewField.checkMark = editorField.checkMark;
+            viewField.name = editorField.name;
             viewField.value = editorField.value;
             viewField.options = editorField.options;
             viewField.optionValues = editorField.optionValues;
+            viewField.selectedValues = editorField.selectedValues;
+            viewField.defaultValue = editorField.defaultValue;
+            viewField.hasDefaultValue = editorField.hasDefaultValue;
             viewField.checked = editorField.checked;
             viewField.readOnly = editorField.readOnly;
             viewField.multiline = editorField.multiline;
             viewField.password = editorField.password;
             viewField.editableChoice = editorField.editableChoice;
+            viewField.editableListBox = editorField.editableListBox;
+            viewField.multiSelect = editorField.multiSelect;
+            viewField.visualSignature = editorField.visualSignature;
+            viewField.editableSignature = editorField.editableSignature;
+            viewField.listTopIndex = editorField.listTopIndex;
+            viewField.editableRadioGroup = editorField.editableRadioGroup;
+            viewField.radioOption = editorField.radioOption;
+            viewField.radioValue = editorField.radioValue;
             viewField.widgetIndex = editorField.widgetIndex;
             viewFields.append(viewField);
         }

@@ -10,6 +10,7 @@
 #include <QApplication>
 #include <QBuffer>
 #include <QDialog>
+#include <QDockWidget>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -33,6 +34,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QRadioButton>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -899,6 +901,7 @@ void MainWindow::addImage()
     }
 
     m_addTextAction->setChecked(false);
+    m_addFormFieldAction->setChecked(false);
     m_drawAction->setChecked(false);
 
     m_view->beginImagePlacement(image);
@@ -1078,9 +1081,123 @@ void MainWindow::showESignatureMenu(const QPoint &position)
     }
 }
 
+void MainWindow::selectSignatureField(int page, const PdfEditor::FormField &field)
+{
+    m_esignAction->setChecked(true);
+    m_signatureFieldPage = page;
+    m_signatureFieldIndex = field.widgetIndex;
+    m_signatureFieldName = field.name;
+    m_signatureFieldHistory = m_history.current();
+    m_view->setSignatureFieldTarget(page, field.widgetIndex);
+    m_signatureFieldLabel->setText(
+        QString("Field: %1 (page %2)\nChoose a signature below. This visual mark is not a "
+                "digital signature; the field will be hidden in other PDF readers.")
+            .arg(field.name.isEmpty() ? QStringLiteral("(unnamed)") : field.name)
+            .arg(page + 1));
+    m_signatureFieldLabel->show();
+    m_cancelSignatureFieldButton->show();
+    m_toolsDock->show();
+    statusBar()->showMessage("Choose an E-signature for the selected field.", 8000);
+}
+
+void MainWindow::clearSignatureFieldTarget()
+{
+    m_signatureFieldPage = -1;
+    m_signatureFieldIndex = -1;
+    m_signatureFieldName.clear();
+    m_signatureFieldHistory.clear();
+    if (m_view)
+        m_view->setSignatureFieldTarget(-1, -1);
+    if (m_signatureFieldLabel)
+        m_signatureFieldLabel->hide();
+    if (m_cancelSignatureFieldButton)
+        m_cancelSignatureFieldButton->hide();
+}
+
+void MainWindow::resetFormFields()
+{
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
+        || m_editor->hasDigitalSignatures()) {
+        statusBar()->showMessage("This document cannot be edited.", 4000);
+        return;
+    }
+    if (QMessageBox::question(
+            this, "Reset form",
+            "Restore editable form fields on all pages to their defaults? "
+            "Visual signatures in those fields will be removed. Read-only and unsupported "
+            "fields will be skipped. You can undo this change.",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+
+    m_view->commitPendingEdits();
+    if (m_view->hasPendingChanges()) {
+        QMessageBox::warning(this, "Reset form",
+                             "Finish or discard pending edits before resetting the form.");
+        return;
+    }
+    EditOperationGuard operation(this);
+    int reset = 0;
+    int skipped = 0;
+    if (!m_editor->resetFormFields(&reset, &skipped)) {
+        const QString error = m_editor->lastError();
+        const bool restored = reopenEditor(m_history.current());
+        QMessageBox::warning(this, "Reset form",
+                             restored ? error : error + "\nCould not restore the document.");
+        updateActions();
+        return;
+    }
+    if (reset > 0) {
+        QList<int> pages;
+        for (int page = 0; page < m_document->pageCount(); ++page)
+            pages.append(page);
+        if (!refreshAfterPageEdit(pages, m_view->currentPage()))
+            return;
+    }
+    const QString message = skipped > 0
+        ? QString("Reset %1 field(s). Skipped %2 read-only, locked, or unsupported field(s).")
+              .arg(reset).arg(skipped)
+        : QString("Reset %1 field(s) to their defaults.").arg(reset);
+    if (skipped > 0)
+        QMessageBox::information(this, "Reset form", message);
+    else
+        statusBar()->showMessage(message, 8000);
+}
+
+void MainWindow::signatureFieldContextAction(int page, int widgetIndex, bool digital)
+{
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
+        || m_editor->hasDigitalSignatures()) {
+        statusBar()->showMessage("This document cannot be edited.", 4000);
+        return;
+    }
+    QVector<PdfEditor::FormField> fields;
+    if (!m_editor->formFieldsOnPage(page, &fields)) {
+        QMessageBox::warning(this, "Signature field", m_editor->lastError());
+        return;
+    }
+    for (const PdfEditor::FormField &field : fields) {
+        if (field.widgetIndex != widgetIndex)
+            continue;
+        if (field.type != PdfEditor::FormFieldType::Signature || !field.fillableSignature
+            || field.readOnly) {
+            QMessageBox::warning(this, "Signature field",
+                                 "This signature field is read-only or unsupported.");
+            return;
+        }
+        if (digital) {
+            clearSignatureFieldTarget();
+            signDocument(page, field.editBounds, widgetIndex, field.name, field.visualSignature);
+        } else {
+            selectSignatureField(page, field);
+        }
+        return;
+    }
+    QMessageBox::warning(this, "Signature field", "That signature field could not be found.");
+}
+
 void MainWindow::beginESignaturePlacement(const QImage &image)
 {
-    if (!m_editor || m_documentLoadPending || m_documentOperationPending
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
         || m_editor->hasDigitalSignatures())
         return;
     if (image.isNull()) {
@@ -1088,8 +1205,59 @@ void MainWindow::beginESignaturePlacement(const QImage &image)
         return;
     }
 
+    if (m_signatureFieldPage >= 0) {
+        if (m_signatureFieldHistory != m_history.current()) {
+            clearSignatureFieldTarget();
+            QMessageBox::warning(this, "Signature field",
+                                 "The document changed. Select the signature field again.");
+            return;
+        }
+        QVector<PdfEditor::FormField> fields;
+        if (!m_editor->formFieldsOnPage(m_signatureFieldPage, &fields)) {
+            QMessageBox::warning(this, "Signature field", m_editor->lastError());
+            return;
+        }
+        bool matches = false;
+        for (const PdfEditor::FormField &field : fields) {
+            if (field.widgetIndex == m_signatureFieldIndex && field.name == m_signatureFieldName
+                && field.type == PdfEditor::FormFieldType::Signature
+                && field.fillableSignature && !field.readOnly) {
+                matches = true;
+                break;
+            }
+        }
+        if (!matches) {
+            clearSignatureFieldTarget();
+            QMessageBox::warning(this, "Signature field",
+                                 "The selected signature field changed or is no longer editable.");
+            return;
+        }
+        const QByteArray data = encodeImageForPdf(image);
+        if (data.isEmpty()) {
+            QMessageBox::warning(this, "Signature field", "Could not prepare the signature image.");
+            return;
+        }
+        const int page = m_signatureFieldPage;
+        const int widgetIndex = m_signatureFieldIndex;
+        EditOperationGuard operation(this);
+        if (!m_editor->setSignatureFieldImage(page, widgetIndex, data)) {
+            const QString error = m_editor->lastError();
+            const bool restored = reopenEditor(m_history.current());
+            QMessageBox::warning(this, "Signature field",
+                                 restored ? error : error + "\nCould not restore the document.");
+            updateActions();
+            return;
+        }
+        clearSignatureFieldTarget();
+        if (refreshAfterPageEdit({ page }, page))
+            statusBar()->showMessage(
+                "Visual signature added. It does not digitally sign or protect the PDF.", 10000);
+        return;
+    }
+
     m_view->commitPendingEdits();
     m_addTextAction->setChecked(false);
+    m_addFormFieldAction->setChecked(false);
     m_drawAction->setChecked(false);
     m_redactAction->setChecked(false);
     m_signAction->setChecked(false);
@@ -1145,6 +1313,239 @@ void MainWindow::replaceImageStamp(int page, const QString &oldId, const QRectF 
     refreshAfterPageEdit({ page }, page);
 }
 
+void MainWindow::addFormField(int page, const QRectF &bounds)
+{
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
+        || m_editor->hasDigitalSignatures())
+        return;
+
+    EditOperationGuard operation(this);
+    if (m_formRadioChoice->isChecked()) {
+        const QString group = m_radioGroupChoice->currentText().trimmed();
+        const QString option = m_radioOptionInput->text().trimmed();
+        QString state;
+        bool documentMayHaveChanged = false;
+        if (!m_editor->addRadioButton(page, bounds, group, option, &state, &documentMayHaveChanged)) {
+            const QString error = m_editor->lastError();
+            if (documentMayHaveChanged && !reopenEditor(m_history.current())) {
+                QMessageBox::warning(this, "Add form field failed",
+                                     error + "\nCould not restore the document.");
+                updateActions();
+                return;
+            }
+            if (documentMayHaveChanged)
+                m_addFormFieldAction->setChecked(true);
+            QMessageBox::warning(this, "Add form field failed", error);
+            updateActions();
+            return;
+        }
+        if (refreshAfterEdit(page, {}, m_view->pageSizes())) {
+            m_addFormFieldAction->setChecked(true);
+            m_formSelectChoice->setChecked(true);
+            m_view->selectFormField(page, group, state);
+            m_radioOptionInput->clear();
+            statusBar()->showMessage("Radio option added. Select Radio button to add another.", 5000);
+        }
+        return;
+    }
+    const PdfEditor::FormFieldType fieldType = m_formCheckBoxChoice->isChecked()
+        ? PdfEditor::FormFieldType::CheckBox
+        : m_formComboBoxChoice->isChecked() ? PdfEditor::FormFieldType::ComboBox
+        : m_formListBoxChoice->isChecked() ? PdfEditor::FormFieldType::ListBox
+        : m_formSignatureChoice->isChecked() ? PdfEditor::FormFieldType::Signature
+                                            : PdfEditor::FormFieldType::Text;
+    QString name;
+    if (!m_editor->nextFormFieldName(fieldType, &name)) {
+        QMessageBox::warning(this, "Add form field failed", m_editor->lastError());
+        return;
+    }
+    bool documentMayHaveChanged = false;
+    if (!m_editor->addFormField(page, bounds, fieldType, name, &documentMayHaveChanged)) {
+        const QString error = m_editor->lastError();
+        if (documentMayHaveChanged) {
+            if (!reopenEditor(m_history.current())) {
+                QMessageBox::warning(this, "Add form field failed",
+                                     error + "\nCould not restore the document.");
+                updateActions();
+                return;
+            }
+            m_addFormFieldAction->setChecked(true);
+        }
+        QMessageBox::warning(this, "Add form field failed", error);
+        updateActions();
+        return;
+    }
+    if (refreshAfterPageEdit({ page }, page)) {
+        m_formSelectChoice->setChecked(true);
+        m_view->selectFormField(page, name);
+        statusBar()->showMessage("Field added. Drag to move, resize, or press Delete.", 5000);
+    }
+}
+
+void MainWindow::moveFormField(int page, int widgetIndex, const QRectF &bounds)
+{
+    if (!m_editor)
+        return;
+    const PageView::FormField selected = m_view->selectedFormField();
+    EditOperationGuard operation(this);
+    if (!m_editor->setFormFieldBounds(page, widgetIndex, bounds)) {
+        const QString error = m_editor->lastError();
+        if (reopenEditor(m_history.current())) {
+            m_addFormFieldAction->setChecked(true);
+            QMessageBox::warning(this, "Edit form field failed", error);
+        } else {
+            QMessageBox::warning(this, "Edit form field failed",
+                                 error + "\nCould not restore the document.");
+        }
+        updateActions();
+        return;
+    }
+    if (refreshAfterPageEdit({ page }, page))
+        m_view->selectFormField(page, selected.name, selected.radioValue);
+}
+
+void MainWindow::deleteFormField(int page, int widgetIndex)
+{
+    if (!m_editor)
+        return;
+    QVector<PdfEditor::FormField> fields;
+    if (!m_editor->formFieldsOnPage(page, &fields)) {
+        QMessageBox::warning(this, "Delete form field failed", m_editor->lastError());
+        return;
+    }
+    PdfEditor::FormField selected;
+    for (const PdfEditor::FormField &field : fields) {
+        if (field.widgetIndex == widgetIndex) {
+            selected = field;
+            break;
+        }
+    }
+    const bool radio = selected.type == PdfEditor::FormFieldType::RadioButton;
+    if (radio && (selected.checked || selected.defaultValue == selected.radioValue
+                  || selected.options.size() == 1)) {
+        QString message = "Delete this radio option?";
+        if (selected.checked)
+            message += "\nThe current selection will be cleared.";
+        if (selected.hasDefaultValue && selected.defaultValue == selected.radioValue)
+            message += "\nThe default will be cleared.";
+        if (selected.options.size() == 1)
+            message += "\nThe empty group will also be removed.";
+        if (QMessageBox::warning(this, "Delete radio option", message,
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+            != QMessageBox::Yes) {
+            m_view->selectFormField(page, selected.name, selected.radioValue);
+            return;
+        }
+    }
+    EditOperationGuard operation(this);
+    if (!m_editor->deleteFormField(page, widgetIndex)) {
+        const QString error = m_editor->lastError();
+        if (reopenEditor(m_history.current())) {
+            m_addFormFieldAction->setChecked(true);
+            QMessageBox::warning(this, "Delete form field failed", error);
+        } else {
+            QMessageBox::warning(this, "Delete form field failed",
+                                 error + "\nCould not restore the document.");
+        }
+        updateActions();
+        return;
+    }
+    if (radio) {
+        if (refreshAfterEdit(page, {}, m_view->pageSizes()))
+            m_addFormFieldAction->setChecked(true);
+    } else {
+        refreshAfterPageEdit({ page }, page);
+    }
+}
+
+void MainWindow::deleteSelectedFormFields()
+{
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
+        || m_editor->hasDigitalSignatures())
+        return;
+    QVector<PageView::FormFieldSelection> selections = m_view->selectedFormFields();
+    if (selections.size() < 2)
+        return;
+    bool hasRadio = false;
+    for (const auto &selection : selections)
+        hasRadio |= selection.field.type == PageView::FormField::Type::RadioButton;
+    QString message = QString("Delete %1 selected fields?").arg(selections.size());
+    if (hasRadio)
+        message += "\nDeleting radio options may clear their current or default selection and remove empty groups.";
+    if (QMessageBox::warning(this, "Delete form fields", message,
+                             QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes)
+        return;
+    std::sort(selections.begin(), selections.end(), [](const auto &a, const auto &b) {
+        return a.page == b.page ? a.field.widgetIndex > b.field.widgetIndex : a.page > b.page;
+    });
+    EditOperationGuard operation(this);
+    QList<int> pages;
+    for (const auto &selection : selections) {
+        if (!m_editor->deleteFormField(selection.page, selection.field.widgetIndex)) {
+            const QString error = m_editor->lastError();
+            if (reopenEditor(m_history.current())) {
+                m_addFormFieldAction->setChecked(true);
+                QMessageBox::warning(this, "Delete form fields failed", error);
+            } else {
+                QMessageBox::warning(this, "Delete form fields failed",
+                                     error + "\nCould not restore the document.");
+            }
+            updateActions();
+            return;
+        }
+        if (!pages.contains(selection.page))
+            pages.append(selection.page);
+    }
+    m_view->clearSelectedFormField();
+    if (hasRadio) {
+        if (refreshAfterEdit(m_view->currentPage(), {}, m_view->pageSizes()))
+            m_addFormFieldAction->setChecked(true);
+    } else {
+        refreshAfterPageEdit(pages, m_view->currentPage());
+    }
+}
+
+void MainWindow::renameFormField(int page, int widgetIndex, const QString &name)
+{
+    if (!m_editor || m_viewOnly || m_documentLoadPending || m_documentOperationPending
+        || m_editor->hasDigitalSignatures())
+        return;
+    bool accepted = false;
+    const QString newName = QInputDialog::getText(
+        this, "Rename form field", "Field name:", QLineEdit::Normal, name, &accepted).trimmed();
+    if (!accepted || newName == name)
+        return;
+
+    EditOperationGuard operation(this);
+    const PageView::FormField selected = m_view->selectedFormField();
+    const bool radio = selected.type == PageView::FormField::Type::RadioButton;
+    const bool renamed = radio
+        ? m_editor->setRadioButtonProperties(page, widgetIndex, newName, selected.radioOption,
+                                             selected.hasDefaultValue ? selected.defaultValue : QString())
+        : m_editor->renameFormField(page, widgetIndex, newName);
+    if (!renamed) {
+        const QString error = m_editor->lastError();
+        if (reopenEditor(m_history.current())) {
+            m_addFormFieldAction->setChecked(true);
+            QMessageBox::warning(this, "Rename form field failed", error);
+        } else {
+            QMessageBox::warning(this, "Rename form field failed",
+                                 error + "\nCould not restore the document.");
+        }
+        updateActions();
+        return;
+    }
+    if (radio) {
+        if (refreshAfterEdit(page, {}, m_view->pageSizes())) {
+            m_addFormFieldAction->setChecked(true);
+            m_view->selectFormField(page, newName, selected.radioValue);
+        }
+    } else if (refreshAfterPageEdit({ page }, page)) {
+        m_view->selectFormField(page, newName);
+    }
+}
+
 bool MainWindow::fillFormField(int page, const QPointF &point, PageView::FormField *result)
 {
     if (!m_editor || m_viewOnly || !result)
@@ -1159,14 +1560,26 @@ bool MainWindow::fillFormField(int page, const QPointF &point, PageView::FormFie
         return false;
 
     result->bounds = field.bounds;
+    result->editBounds = field.editBounds;
+    result->name = field.name;
+    result->fontSize = field.fontSize;
+    result->fontFamily = field.fontFamily;
+    result->color = field.color;
+    result->checkMark = field.checkMark;
     result->value = field.value;
     result->options = field.options;
     result->optionValues = field.optionValues;
+    result->selectedValues = field.selectedValues;
+    result->defaultValue = field.defaultValue;
+    result->hasDefaultValue = field.hasDefaultValue;
     result->checked = field.checked;
     result->readOnly = field.readOnly;
     result->multiline = field.multiline;
     result->password = field.password;
     result->editableChoice = field.editableChoice;
+    result->editableListBox = field.editableListBox;
+    result->multiSelect = field.multiSelect;
+    result->listTopIndex = field.listTopIndex;
     result->widgetIndex = field.widgetIndex;
     if (field.readOnly) {
         const QString fieldName = field.label.isEmpty() ? field.name : field.label;
@@ -1185,6 +1598,15 @@ bool MainWindow::fillFormField(int page, const QPointF &point, PageView::FormFie
         return true;
     case PdfEditor::FormFieldType::ListBox:
         result->type = PageView::FormField::Type::ListBox;
+        return true;
+    case PdfEditor::FormFieldType::Signature:
+        if (!field.fillableSignature) {
+            QMessageBox::information(this, "Signature field",
+                                     "Only standalone unsigned signature fields without "
+                                     "actions or locks can currently be filled here.");
+        } else {
+            selectSignatureField(page, field);
+        }
         return true;
     case PdfEditor::FormFieldType::CheckBox:
         result->type = PageView::FormField::Type::CheckBox;
@@ -1218,6 +1640,23 @@ bool MainWindow::commitFormField(int page, int widgetIndex, const QString &value
     EditOperationGuard operation(this);
     bool pageLocal = false;
     if (!m_editor->setFormFieldValue(page, widgetIndex, value, &pageLocal)) {
+        QMessageBox::warning(this, "Fill form failed", m_editor->lastError());
+        reopenEditor(m_history.current());
+        updateActions();
+        return false;
+    }
+    if (pageLocal)
+        return refreshAfterPageEdit({ page }, page);
+    return refreshAfterEdit(page, {}, m_view->pageSizes());
+}
+
+bool MainWindow::commitListBox(int page, int widgetIndex, const QStringList &values)
+{
+    if (!m_editor)
+        return false;
+    EditOperationGuard operation(this);
+    bool pageLocal = false;
+    if (!m_editor->setListBoxValues(page, widgetIndex, values, &pageLocal)) {
         QMessageBox::warning(this, "Fill form failed", m_editor->lastError());
         reopenEditor(m_history.current());
         updateActions();
@@ -1305,6 +1744,7 @@ void MainWindow::stepHistory(const QString &path, bool undo)
     EditOperationGuard operation(this);
 
     const int page = m_view->currentPage();
+    const bool editingForms = m_addFormFieldAction->isChecked();
     if (!showFile(path, page, true, false, true))
         return;
     if (undo)
@@ -1313,6 +1753,8 @@ void MainWindow::stepHistory(const QString &path, bool undo)
         m_history.redo();
 
     refreshFormFieldOverlays();
+    if (editingForms)
+        m_addFormFieldAction->setChecked(true);
 
     updateActions();
     updateTitle();

@@ -16,13 +16,16 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QDoubleSpinBox>
 #include <QDesktopServices>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -32,6 +35,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QListWidget>
+#include <QRadioButton>
 #include <QScrollArea>
 #include <QShortcut>
 #include <QStackedWidget>
@@ -58,7 +62,7 @@ constexpr int kToolbarIconSize = 32;
 constexpr int kNumericControlWidth = 88;
 
 enum ToolsPage { kToolsPageNone = 0, kToolsPageText, kToolsPageDraw, kToolsPageRedaction,
-                 kToolsPageImage, kToolsPageESign };
+                 kToolsPageImage, kToolsPageESign, kToolsPageFormField };
 
 QIcon styleIcon(const QString &letter, bool bold, bool italic, bool underline)
 {
@@ -264,10 +268,28 @@ void MainWindow::setupViewer()
         m_redactAction->setChecked(active);
     });
     connect(m_view, &PageView::signaturePlacementRequested,
-            this, &MainWindow::signDocument);
+            this, [this](int page, const QRectF &bounds) { signDocument(page, bounds); });
     connect(m_view, &PageView::signatureToolChanged, this, [this](bool active) {
         QSignalBlocker blocker(m_signAction);
         m_signAction->setChecked(active);
+    });
+    connect(m_view, &PageView::formFieldPlacementRequested,
+            this, &MainWindow::addFormField);
+    connect(m_view, &PageView::formFieldBoundsChanged,
+            this, &MainWindow::moveFormField);
+    connect(m_view, &PageView::formFieldDeleteRequested,
+            this, &MainWindow::deleteFormField);
+    connect(m_view, &PageView::formFieldsDeleteRequested,
+            this, &MainWindow::deleteSelectedFormFields);
+    connect(m_view, &PageView::formFieldRenameRequested,
+            this, &MainWindow::renameFormField);
+    connect(m_view, &PageView::signatureFieldESignRequested, this,
+            [this](int page, int index) { signatureFieldContextAction(page, index, false); });
+    connect(m_view, &PageView::signatureFieldDigitalSignRequested, this,
+            [this](int page, int index) { signatureFieldContextAction(page, index, true); });
+    connect(m_view, &PageView::formFieldToolChanged, this, [this](bool active) {
+        QSignalBlocker blocker(m_addFormFieldAction);
+        m_addFormFieldAction->setChecked(active);
     });
     connect(m_view, &PageView::imagePlaced, this, &MainWindow::placeImage);
     connect(m_view, &PageView::imageStampReplaced, this, &MainWindow::replaceImageStamp);
@@ -305,6 +327,10 @@ void MainWindow::setupViewer()
     m_view->setFormFieldValueHandler(
         [this](int page, int widgetIndex, const QString &value) {
             return commitFormField(page, widgetIndex, value);
+        });
+    m_view->setListBoxValueHandler(
+        [this](int page, int widgetIndex, const QStringList &values) {
+            return commitListBox(page, widgetIndex, values);
         });
     m_view->setTextAnnotationHandler(
         [this](int page, const QPointF &point, int *annotationId, QRectF *bounds,
@@ -565,6 +591,24 @@ void MainWindow::setupMenus()
         }
     });
 
+    m_addFormFieldAction = editMenu->addAction("Add fillable form field");
+    m_addFormFieldAction->setCheckable(true);
+    connect(m_addFormFieldAction, &QAction::toggled, this, [this](bool on) {
+        if (on) {
+            m_view->commitPendingEdits();
+            m_formSelectChoice->setChecked(true);
+        }
+        m_view->setFormFieldToolActive(on);
+        if (on)
+            statusBar()->showMessage(
+                "Choose a field type in Tools, then click or drag on the page. "
+                "Use Select to move, resize or delete fields.",
+                10000);
+    });
+
+    m_resetFormAction = editMenu->addAction("Reset form...");
+    connect(m_resetFormAction, &QAction::triggered, this, &MainWindow::resetFormFields);
+
     m_drawAction = editMenu->addAction("&Draw");
     m_drawAction->setCheckable(true);
     m_drawAction->setShortcut(Qt::CTRL | Qt::Key_D);
@@ -634,6 +678,7 @@ void MainWindow::setupMenus()
     auto *toolGroup = new QActionGroup(this);
     toolGroup->setExclusionPolicy(QActionGroup::ExclusionPolicy::ExclusiveOptional);
     toolGroup->addAction(m_addTextAction);
+    toolGroup->addAction(m_addFormFieldAction);
     toolGroup->addAction(m_drawAction);
     toolGroup->addAction(m_redactAction);
     toolGroup->addAction(m_signAction);
@@ -788,6 +833,11 @@ void MainWindow::setupToolsToolbar()
     toolbar->addAction(m_addTextAction);
     m_addTextAction->setIcon(QIcon(":/icons/addtext.png"));
     m_addTextAction->setToolTip("Add text to the PDF (active when checked)");
+
+    toolbar->addAction(m_addFormFieldAction);
+    m_addFormFieldAction->setIcon(QIcon(":/icons/fillableforms.png"));
+    m_addFormFieldAction->setIconText("Form field");
+    m_addFormFieldAction->setToolTip("Add an interactive form field");
 
     m_deleteTextAction = new QAction(QIcon(":/icons/deletetext.png"),
                                      "Delete selected text box", this);
@@ -1220,6 +1270,15 @@ void MainWindow::setupToolsPane()
         "certificate-based digital signature.");
     esignHint->setWordWrap(true);
     esignLayout->addWidget(esignHint);
+    m_signatureFieldLabel = new QLabel;
+    m_signatureFieldLabel->setWordWrap(true);
+    m_signatureFieldLabel->hide();
+    esignLayout->addWidget(m_signatureFieldLabel);
+    m_cancelSignatureFieldButton = new QPushButton("Cancel field selection");
+    m_cancelSignatureFieldButton->hide();
+    connect(m_cancelSignatureFieldButton, &QPushButton::clicked,
+            this, &MainWindow::clearSignatureFieldTarget);
+    esignLayout->addWidget(m_cancelSignatureFieldButton);
 
     esignLayout->addWidget(actionButton(m_esignTypeAction, "Type a signature..."));
     esignLayout->addWidget(actionButton(m_esignDrawAction, "Draw a signature..."));
@@ -1259,6 +1318,638 @@ void MainWindow::setupToolsPane()
 
     esignPageLayout->addWidget(esignGroup);
     stack->addWidget(esignPage);
+
+    // page 6: form fields
+    auto *formPage = new QWidget;
+    auto *formPageLayout = new QVBoxLayout(formPage);
+    auto *formGroup = new QGroupBox("Form field");
+    auto *formLayout = new QVBoxLayout(formGroup);
+    auto *formHint = new QLabel(
+        "Choose a field type, then click to place it or drag to size it. "
+        "Use Select to move, resize, or delete a field.");
+    formHint->setWordWrap(true);
+    formLayout->addWidget(formHint);
+
+    m_formSelectChoice = new QRadioButton("Select");
+    m_formTextChoice = new QRadioButton("Text field");
+    m_formCheckBoxChoice = new QRadioButton("Checkbox");
+    m_formComboBoxChoice = new QRadioButton("Dropdown");
+    m_formListBoxChoice = new QRadioButton("List box");
+    m_formRadioChoice = new QRadioButton("Radio button");
+    m_formSignatureChoice = new QRadioButton("Signature field");
+    m_formSelectChoice->setChecked(true);
+    formLayout->addWidget(m_formSelectChoice);
+    formLayout->addWidget(m_formTextChoice);
+    formLayout->addWidget(m_formCheckBoxChoice);
+    formLayout->addWidget(m_formComboBoxChoice);
+    formLayout->addWidget(m_formListBoxChoice);
+    formLayout->addWidget(m_formRadioChoice);
+    formLayout->addWidget(m_formSignatureChoice);
+    const QString listCompatibilityText =
+        "List boxes may not work correctly in other PDF readers or editors.";
+    const QString signatureCompatibilityText =
+        "Signature fields may not work in all PDF readers or editors. "
+        "A visual E-sign hides the field in other readers, but the mark remains visible.";
+    auto *listPlacementHint = new QLabel(listCompatibilityText);
+    listPlacementHint->setWordWrap(true);
+    listPlacementHint->setVisible(false);
+    formLayout->addWidget(listPlacementHint);
+    auto *signaturePlacementHint = new QLabel(signatureCompatibilityText);
+    signaturePlacementHint->setWordWrap(true);
+    signaturePlacementHint->setVisible(false);
+    formLayout->addWidget(signaturePlacementHint);
+    auto *radioPlacement = new QWidget;
+    auto *radioPlacementLayout = new QFormLayout(radioPlacement);
+    radioPlacementLayout->setContentsMargins(0, 0, 0, 0);
+    m_radioGroupChoice = new QComboBox;
+    m_radioGroupChoice->setEditable(true);
+    m_radioGroupChoice->setInsertPolicy(QComboBox::NoInsert);
+    m_radioGroupChoice->lineEdit()->setPlaceholderText("New or existing group");
+    m_radioOptionInput = new QLineEdit;
+    m_radioOptionInput->setPlaceholderText("Option name");
+    radioPlacementLayout->addRow("Group:", m_radioGroupChoice);
+    radioPlacementLayout->addRow("Option:", m_radioOptionInput);
+    auto *radioHint = new QLabel("Enter a group and option, then place the button. "
+                                 "Use the same group for related options.");
+    radioHint->setWordWrap(true);
+    radioPlacementLayout->addRow(radioHint);
+    radioPlacement->setVisible(false);
+    formLayout->addWidget(radioPlacement);
+    connect(m_formSelectChoice, &QRadioButton::toggled, this, [this](bool on) {
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::Select);
+    });
+    connect(m_formTextChoice, &QRadioButton::toggled, this, [this](bool on) {
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::AddText);
+    });
+    connect(m_formCheckBoxChoice, &QRadioButton::toggled, this, [this](bool on) {
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::AddCheckBox);
+    });
+    connect(m_formComboBoxChoice, &QRadioButton::toggled, this, [this](bool on) {
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::AddComboBox);
+    });
+    connect(m_formListBoxChoice, &QRadioButton::toggled, this, [this, listPlacementHint](bool on) {
+        listPlacementHint->setVisible(on);
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::AddListBox);
+    });
+    connect(m_formSignatureChoice, &QRadioButton::toggled, this,
+            [this, signaturePlacementHint](bool on) {
+        signaturePlacementHint->setVisible(on);
+        if (on)
+            m_view->setFormFieldMode(PageView::FormFieldMode::AddSignature);
+    });
+    connect(m_formRadioChoice, &QRadioButton::toggled, this,
+            [this, radioPlacement](bool on) {
+        radioPlacement->setVisible(on);
+        if (!on)
+            return;
+        QStringList groups;
+        if (!m_editor || !m_editor->radioGroupNames(&groups)) {
+            if (m_editor)
+                QMessageBox::warning(this, "Radio groups", m_editor->lastError());
+            m_formSelectChoice->setChecked(true);
+            return;
+        }
+        const QString previous = m_radioGroupChoice->currentText();
+        m_radioGroupChoice->clear();
+        m_radioGroupChoice->addItems(groups);
+        m_radioGroupChoice->setEditText(previous);
+        m_view->setFormFieldMode(PageView::FormFieldMode::AddRadioButton);
+    });
+    connect(m_view, &PageView::formFieldSelectModeRequested, this, [this]() {
+        m_formSelectChoice->setChecked(true);
+    });
+    auto *deleteField = new QPushButton("Delete selected field");
+    deleteField->setEnabled(false);
+    connect(deleteField, &QPushButton::clicked, m_view, &PageView::deleteSelectedFormField);
+    connect(m_view, &PageView::formFieldSelectionChanged, deleteField,
+            &QPushButton::setEnabled);
+    connect(m_view, &PageView::formFieldSelectionChanged, deleteField, [this, deleteField](bool) {
+        deleteField->setText(m_view->selectedFormFields().size() > 1
+                                 ? "Delete selected fields" : "Delete selected field");
+    });
+    formLayout->addWidget(deleteField);
+    auto *resetForm = new QPushButton("Reset form...");
+    resetForm->setToolTip("Restore editable fields throughout the document to their defaults.");
+    connect(resetForm, &QPushButton::clicked, m_resetFormAction, &QAction::trigger);
+    connect(m_resetFormAction, &QAction::changed, resetForm, [this, resetForm]() {
+        resetForm->setEnabled(m_resetFormAction->isEnabled());
+    });
+    formLayout->addWidget(resetForm);
+
+    auto *styleGroup = new QGroupBox("Selected field options");
+    auto *styleLayout = new QFormLayout(styleGroup);
+    auto *fieldName = new QLineEdit;
+    auto *nameLabel = new QLabel("Name:");
+    auto *radioOption = new QLineEdit;
+    auto *radioOptionLabel = new QLabel("Option:");
+    auto *fieldWidth = new QDoubleSpinBox;
+    auto *fieldHeight = new QDoubleSpinBox;
+    for (QDoubleSpinBox *dimension : { fieldWidth, fieldHeight }) {
+        dimension->setDecimals(3);
+        dimension->setRange(0.001, 10000000);
+        dimension->setSuffix(" pt");
+        dimension->setKeyboardTracking(false);
+    }
+    styleLayout->addRow(nameLabel, fieldName);
+    styleLayout->addRow(radioOptionLabel, radioOption);
+    styleLayout->addRow("Width:", fieldWidth);
+    styleLayout->addRow("Height:", fieldHeight);
+    auto *fieldFont = new QComboBox;
+    fieldFont->addItems(AnnotationFonts::families());
+    auto *fieldMark = new QComboBox;
+    fieldMark->addItem("Check", int(PdfEditor::CheckMark::Check));
+    fieldMark->addItem("Cross", int(PdfEditor::CheckMark::Cross));
+    fieldMark->addItem("Shade", int(PdfEditor::CheckMark::Shade));
+    auto *fieldColor = new ColorMenuButton(Qt::black);
+    auto *fontLabel = new QLabel("Font:");
+    auto *markLabel = new QLabel("Mark:");
+    auto *colorLabel = new QLabel("Color:");
+    styleLayout->addRow(fontLabel, fieldFont);
+    styleLayout->addRow(markLabel, fieldMark);
+    styleLayout->addRow(colorLabel, fieldColor);
+    auto *optionsWidget = new QWidget;
+    auto *optionsLayout = new QVBoxLayout(optionsWidget);
+    optionsLayout->setContentsMargins(0, 0, 0, 0);
+    auto *optionList = new QListWidget;
+    optionList->setMinimumHeight(100);
+    optionList->setMaximumHeight(150);
+    optionsLayout->addWidget(optionList);
+    auto *optionButtons = new QHBoxLayout;
+    auto *addOption = new QPushButton("Add");
+    auto *renameOption = new QPushButton("Rename");
+    auto *removeOption = new QPushButton("Remove");
+    optionButtons->addWidget(addOption);
+    optionButtons->addWidget(renameOption);
+    optionButtons->addWidget(removeOption);
+    optionsLayout->addLayout(optionButtons);
+    auto *orderButtons = new QHBoxLayout;
+    auto *optionUp = new QPushButton("Move up");
+    auto *optionDown = new QPushButton("Move down");
+    orderButtons->addWidget(optionUp);
+    orderButtons->addWidget(optionDown);
+    optionsLayout->addLayout(orderButtons);
+    auto *defaultChoice = new QComboBox;
+    auto *optionsLabel = new QLabel("Options:");
+    auto *defaultLabel = new QLabel("Default:");
+    auto *selectionMode = new QComboBox;
+    selectionMode->addItem("Single selection", false);
+    selectionMode->addItem("Multiple selection", true);
+    auto *selectionModeLabel = new QLabel("Selection:");
+    styleLayout->addRow(optionsLabel, optionsWidget);
+    styleLayout->addRow(defaultLabel, defaultChoice);
+    styleLayout->addRow(selectionModeLabel, selectionMode);
+    auto *listCompatibilityHint = new QLabel(listCompatibilityText);
+    listCompatibilityHint->setWordWrap(true);
+    styleLayout->addRow(listCompatibilityHint);
+    auto *signatureCompatibilityHint = new QLabel(signatureCompatibilityText);
+    signatureCompatibilityHint->setWordWrap(true);
+    styleLayout->addRow(signatureCompatibilityHint);
+    const auto updateDefaults = [optionList, defaultChoice]() {
+        const QVariant previous = defaultChoice->currentData();
+        const QSignalBlocker blocker(defaultChoice);
+        defaultChoice->clear();
+        defaultChoice->addItem("No default");
+        for (int i = 0; i < optionList->count(); ++i) {
+            QListWidgetItem *item = optionList->item(i);
+            defaultChoice->addItem(item->text(), item->data(Qt::UserRole));
+        }
+        const int index = previous.isValid() ? defaultChoice->findData(previous) : 0;
+        defaultChoice->setCurrentIndex(index < 0 ? 0 : index);
+    };
+    connect(addOption, &QPushButton::clicked, this, [this, optionList, updateDefaults]() {
+        bool accepted = false;
+        const QString label = QInputDialog::getText(this, "Add option", "Option:",
+                                                     QLineEdit::Normal, QString(), &accepted).trimmed();
+        if (!accepted)
+            return;
+        if (label.isEmpty()) {
+            QMessageBox::warning(this, "Form option", "Enter a nonempty option.");
+            return;
+        }
+        for (int i = 0; i < optionList->count(); ++i) {
+            if (optionList->item(i)->text() == label
+                || optionList->item(i)->data(Qt::UserRole).toString() == label) {
+                QMessageBox::warning(this, "Form option", "That option or its value already exists.");
+                return;
+            }
+        }
+        auto *item = new QListWidgetItem(label, optionList);
+        item->setData(Qt::UserRole, label);
+        optionList->setCurrentItem(item);
+        updateDefaults();
+    });
+    connect(renameOption, &QPushButton::clicked, this, [this, optionList, updateDefaults]() {
+        QListWidgetItem *item = optionList->currentItem();
+        if (!item)
+            return;
+        bool accepted = false;
+        const QString label = QInputDialog::getText(this, "Rename option", "Option:",
+                                                     QLineEdit::Normal, item->text(), &accepted).trimmed();
+        if (!accepted)
+            return;
+        if (label.isEmpty()) {
+            QMessageBox::warning(this, "Form option", "Enter a nonempty option.");
+            return;
+        }
+        for (int i = 0; i < optionList->count(); ++i) {
+            if (optionList->item(i) != item && optionList->item(i)->text() == label) {
+                QMessageBox::warning(this, "Form option", "That option already exists.");
+                return;
+            }
+        }
+        item->setText(label);
+        updateDefaults();
+    });
+    connect(removeOption, &QPushButton::clicked, this, [optionList, updateDefaults]() {
+        delete optionList->takeItem(optionList->currentRow());
+        updateDefaults();
+    });
+    connect(optionUp, &QPushButton::clicked, this, [optionList, updateDefaults]() {
+        const int row = optionList->currentRow();
+        if (row > 0) {
+            QListWidgetItem *item = optionList->takeItem(row);
+            optionList->insertItem(row - 1, item);
+            optionList->setCurrentItem(item);
+            updateDefaults();
+        }
+    });
+    connect(optionDown, &QPushButton::clicked, this, [optionList, updateDefaults]() {
+        const int row = optionList->currentRow();
+        if (row >= 0 && row + 1 < optionList->count()) {
+            QListWidgetItem *item = optionList->takeItem(row);
+            optionList->insertItem(row + 1, item);
+            optionList->setCurrentItem(item);
+            updateDefaults();
+        }
+    });
+    auto *applyStyle = new QPushButton("Apply options");
+    styleLayout->addRow(applyStyle);
+    styleGroup->setVisible(false);
+    formLayout->addWidget(styleGroup);
+    auto *bulkGroup = new QGroupBox("Selected fields options");
+    auto *bulkLayout = new QFormLayout(bulkGroup);
+    auto *bulkHint = new QLabel("Changes apply to all selected fields. Other properties stay unchanged.");
+    bulkHint->setWordWrap(true);
+    bulkLayout->addRow(bulkHint);
+    auto *bulkWidth = new QDoubleSpinBox;
+    auto *bulkHeight = new QDoubleSpinBox;
+    for (QDoubleSpinBox *dimension : {bulkWidth, bulkHeight}) {
+        dimension->setDecimals(3);
+        dimension->setRange(0, 10000000);
+        dimension->setSpecialValueText("Mixed");
+        dimension->setSuffix(" pt");
+        dimension->setKeyboardTracking(false);
+    }
+    bulkLayout->addRow("Width:", bulkWidth);
+    bulkLayout->addRow("Height:", bulkHeight);
+    auto *bulkFontLabel = new QLabel("Font:");
+    auto *bulkFont = new QComboBox;
+    bulkFont->addItems(AnnotationFonts::families());
+    bulkFont->setPlaceholderText("Mixed");
+    bulkLayout->addRow(bulkFontLabel, bulkFont);
+    auto *bulkMarkLabel = new QLabel("Mark:");
+    auto *bulkMark = new QComboBox;
+    bulkMark->addItem("Check", int(PdfEditor::CheckMark::Check));
+    bulkMark->addItem("Cross", int(PdfEditor::CheckMark::Cross));
+    bulkMark->addItem("Shade", int(PdfEditor::CheckMark::Shade));
+    bulkMark->setPlaceholderText("Mixed");
+    bulkLayout->addRow(bulkMarkLabel, bulkMark);
+    auto *bulkColorLabel = new QLabel("Color:");
+    auto *bulkColor = new ColorMenuButton(Qt::black);
+    bulkLayout->addRow(bulkColorLabel, bulkColor);
+    auto *bulkApply = new QPushButton("Apply to selected fields");
+    bulkLayout->addRow(bulkApply);
+    bulkGroup->setVisible(false);
+    formLayout->addWidget(bulkGroup);
+    connect(m_view, &PageView::formFieldSelectionChanged, this,
+            [this, bulkGroup, bulkWidth, bulkHeight, bulkFontLabel, bulkFont,
+             bulkMarkLabel, bulkMark, bulkColorLabel, bulkColor](bool) {
+        const auto selections = m_view->selectedFormFields();
+        bool sameType = selections.size() > 1;
+        for (const auto &selection : selections)
+            sameType = sameType && selection.field.type == selections.first().field.type;
+        bulkGroup->setVisible(sameType);
+        if (!sameType)
+            return;
+        const PageView::FormField &field = selections.first().field;
+        bool sameWidth = true, sameHeight = true, sameFont = true, sameMark = true, sameColor = true;
+        for (const auto &selection : selections) {
+            sameWidth &= selection.field.editBounds.width() == field.editBounds.width();
+            sameHeight &= selection.field.editBounds.height() == field.editBounds.height();
+            sameFont &= selection.field.fontFamily == field.fontFamily;
+            sameMark &= selection.field.checkMark == field.checkMark;
+            sameColor &= selection.field.color == field.color;
+        }
+        bulkWidth->setValue(sameWidth ? field.editBounds.width() : 0);
+        bulkHeight->setValue(sameHeight ? field.editBounds.height() : 0);
+        bulkWidth->setProperty("initialValue", bulkWidth->value());
+        bulkHeight->setProperty("initialValue", bulkHeight->value());
+        const bool text = field.type == PageView::FormField::Type::Text;
+        const bool checkbox = field.type == PageView::FormField::Type::CheckBox;
+        bulkFontLabel->setVisible(text);
+        bulkFont->setVisible(text);
+        bulkMarkLabel->setVisible(checkbox);
+        bulkMark->setVisible(checkbox);
+        bulkColorLabel->setVisible(text || checkbox);
+        bulkColor->setVisible(text || checkbox);
+        bulkFont->setCurrentIndex(sameFont ? bulkFont->findText(field.fontFamily) : -1);
+        bulkMark->setCurrentIndex(sameMark ? bulkMark->findData(int(field.checkMark)) : -1);
+        bulkFont->setProperty("changed", false);
+        bulkMark->setProperty("changed", false);
+        if (sameColor)
+            bulkColor->setColor(field.color);
+        else
+            bulkColor->setMixed();
+        bulkColor->setProperty("changed", false);
+    });
+    for (QComboBox *choice : {bulkFont, bulkMark}) {
+        connect(choice, qOverload<int>(&QComboBox::currentIndexChanged), choice, [choice](int index) {
+            choice->setProperty("changed", index >= 0);
+        });
+        connect(choice, qOverload<int>(&QComboBox::activated), choice, [choice](int index) {
+            choice->setProperty("changed", index >= 0);
+        });
+    }
+    connect(bulkColor, &ColorMenuButton::colorChanged, bulkColor, [bulkColor](const QColor &) {
+        bulkColor->setProperty("changed", true);
+    });
+    connect(bulkApply, &QPushButton::clicked, this,
+            [this, bulkWidth, bulkHeight, bulkFont, bulkMark, bulkColor]() {
+        const auto selections = m_view->selectedFormFields();
+        if (!m_editor || selections.size() < 2 || m_viewOnly || m_documentLoadPending
+            || m_documentOperationPending || m_editor->hasDigitalSignatures())
+            return;
+        const auto type = selections.first().field.type;
+        for (const auto &selection : selections) {
+            if (selection.field.type != type)
+                return;
+        }
+        bulkWidth->interpretText();
+        bulkHeight->interpretText();
+        const bool width = bulkWidth->value() != bulkWidth->property("initialValue").toDouble();
+        const bool height = bulkHeight->value() != bulkHeight->property("initialValue").toDouble();
+        const bool font = type == PageView::FormField::Type::Text && bulkFont->property("changed").toBool();
+        const bool mark = type == PageView::FormField::Type::CheckBox && bulkMark->property("changed").toBool();
+        const bool color = (type == PageView::FormField::Type::Text
+                            || type == PageView::FormField::Type::CheckBox)
+                           && bulkColor->property("changed").toBool();
+        if (!width && !height && !font && !mark && !color)
+            return;
+        const QVector<QSizeF> pageSizes = m_view->pageSizes();
+        for (const auto &selection : selections) {
+            QRectF bounds = selection.field.editBounds;
+            if (width)
+                bounds.setWidth(bulkWidth->value());
+            if (height)
+                bounds.setHeight(bulkHeight->value());
+            if ((width || height)
+                && (bounds.width() < 6 || bounds.height() < 6 || selection.page < 0
+                    || selection.page >= pageSizes.size()
+                    || bounds.right() > pageSizes[selection.page].width()
+                    || bounds.bottom() > pageSizes[selection.page].height())) {
+                QMessageBox::warning(this, "Edit form fields failed",
+                                     "Each field must be at least 6 points wide and high and fit on its page.");
+                return;
+            }
+        }
+        EditOperationGuard operation(this);
+        QList<int> pages;
+        bool modified = false;
+        for (const auto &selection : selections) {
+            const auto &field = selection.field;
+            QRectF bounds = field.editBounds;
+            if (width)
+                bounds.setWidth(bulkWidth->value());
+            if (height)
+                bounds.setHeight(bulkHeight->value());
+            const QString family = font ? bulkFont->currentText()
+                : (type == PageView::FormField::Type::Text ? field.fontFamily : QStringLiteral("Helvetica"));
+            const QColor chosenColor = color ? bulkColor->color() : field.color;
+            const auto chosenMark = mark ? static_cast<PdfEditor::CheckMark>(bulkMark->currentData().toInt())
+                                         : field.checkMark;
+            const bool boundsChanged = (width || height) && bounds != field.editBounds;
+            const bool styleChanged = font || mark || (color && chosenColor != field.color);
+            if ((boundsChanged
+                 && !m_editor->setFormFieldBounds(selection.page, field.widgetIndex, bounds))
+                || (styleChanged
+                    && !m_editor->setFormFieldStyle(selection.page, field.widgetIndex,
+                                                    family, chosenColor, chosenMark,
+                                                    !font, !color, !mark))) {
+                const QString error = m_editor->lastError();
+                if (reopenEditor(m_history.current())) {
+                    m_addFormFieldAction->setChecked(true);
+                    QMessageBox::warning(this, "Edit form fields failed", error);
+                } else {
+                    QMessageBox::warning(this, "Edit form fields failed",
+                                         error + "\nCould not restore the document.");
+                }
+                updateActions();
+                return;
+            }
+            modified |= boundsChanged || styleChanged;
+            if ((boundsChanged || styleChanged) && !pages.contains(selection.page))
+                pages.append(selection.page);
+        }
+        if (modified) {
+            m_view->clearSelectedFormField();
+            refreshAfterPageEdit(pages, m_view->currentPage());
+        }
+    });
+    connect(m_view, &PageView::formFieldSelectionChanged, this,
+            [this, styleGroup, nameLabel, fieldName, radioOptionLabel, radioOption,
+             fieldWidth, fieldHeight, fontLabel, fieldFont,
+             markLabel, fieldMark, colorLabel, fieldColor, optionsLabel, optionsWidget,
+             optionList, defaultLabel, defaultChoice, updateDefaults, addOption, renameOption,
+             removeOption, optionUp, optionDown, selectionMode, selectionModeLabel,
+             listCompatibilityHint, signatureCompatibilityHint](bool selected) {
+        const bool single = selected && m_view->selectedFormFields().size() == 1;
+        styleGroup->setVisible(single);
+        if (!single)
+            return;
+        const PageView::FormField field = m_view->selectedFormField();
+        fieldName->setText(field.name);
+        fieldWidth->setValue(field.editBounds.width());
+        fieldHeight->setValue(field.editBounds.height());
+        fieldWidth->setProperty("initialValue", fieldWidth->value());
+        fieldHeight->setProperty("initialValue", fieldHeight->value());
+        const bool text = field.type == PageView::FormField::Type::Text;
+        const bool checkbox = field.type == PageView::FormField::Type::CheckBox;
+        const bool dropdown = field.type == PageView::FormField::Type::ComboBox;
+        const bool list = field.type == PageView::FormField::Type::ListBox;
+        const bool radio = field.type == PageView::FormField::Type::RadioButton;
+        listCompatibilityHint->setVisible(list);
+        signatureCompatibilityHint->setVisible(field.type == PageView::FormField::Type::Signature);
+        selectionModeLabel->setVisible(list);
+        selectionMode->setVisible(list);
+        selectionMode->setCurrentIndex(field.multiSelect ? 1 : 0);
+        nameLabel->setText(radio ? "Group name:" : "Name:");
+        radioOptionLabel->setVisible(radio);
+        radioOption->setVisible(radio);
+        radioOption->setText(field.radioOption);
+        if (radio)
+            m_radioGroupChoice->setEditText(field.name);
+        fontLabel->setVisible(text);
+        fieldFont->setVisible(text);
+        markLabel->setVisible(checkbox);
+        fieldMark->setVisible(checkbox);
+        colorLabel->setVisible(text || checkbox);
+        fieldColor->setVisible(text || checkbox);
+        optionsLabel->setVisible(dropdown || radio || list);
+        optionsWidget->setVisible(dropdown || radio || list);
+        defaultLabel->setVisible(dropdown || radio || list);
+        defaultChoice->setVisible(dropdown || radio || list);
+        for (QPushButton *button : { addOption, renameOption, removeOption, optionUp, optionDown })
+            button->setVisible(dropdown || list);
+        fieldFont->setCurrentText(field.fontFamily);
+        fieldMark->setCurrentIndex(fieldMark->findData(int(field.checkMark)));
+        fieldColor->setColor(field.color);
+        optionList->clear();
+        defaultChoice->clear();
+        for (int i = 0; i < field.options.size(); ++i) {
+            auto *item = new QListWidgetItem(field.options[i], optionList);
+            item->setData(Qt::UserRole, field.optionValues.value(i, field.options[i]));
+        }
+        updateDefaults();
+        if (field.hasDefaultValue) {
+            int index = defaultChoice->findData(field.defaultValue);
+            if (index < 0) {
+                defaultChoice->addItem("Unavailable default: " + field.defaultValue,
+                                       field.defaultValue);
+                index = defaultChoice->count() - 1;
+            }
+            defaultChoice->setCurrentIndex(index);
+        }
+    });
+    connect(applyStyle, &QPushButton::clicked, this,
+            [this, fieldName, radioOption, fieldWidth, fieldHeight, fieldFont, fieldMark, fieldColor,
+             optionList, defaultChoice, selectionMode]() {
+        const int page = m_view->selectedFormPage();
+        const PageView::FormField field = m_view->selectedFormField();
+        if (!m_editor || page < 0 || m_viewOnly || m_documentLoadPending
+            || m_documentOperationPending || m_editor->hasDigitalSignatures())
+            return;
+        fieldWidth->interpretText();
+        fieldHeight->interpretText();
+        const QString name = fieldName->text() == field.name ? field.name : fieldName->text().trimmed();
+        const bool nameChanged = name != field.name;
+        const bool widthChanged = fieldWidth->value() != fieldWidth->property("initialValue").toDouble();
+        const bool heightChanged = fieldHeight->value() != fieldHeight->property("initialValue").toDouble();
+        QRectF bounds = field.editBounds;
+        if (widthChanged)
+            bounds.setWidth(fieldWidth->value());
+        if (heightChanged)
+            bounds.setHeight(fieldHeight->value());
+        const auto mark = static_cast<PdfEditor::CheckMark>(fieldMark->currentData().toInt());
+        const bool dropdown = field.type == PageView::FormField::Type::ComboBox;
+        const bool list = field.type == PageView::FormField::Type::ListBox;
+        const bool radio = field.type == PageView::FormField::Type::RadioButton;
+        const bool styleChanged = (field.type == PageView::FormField::Type::Text
+                                   || field.type == PageView::FormField::Type::CheckBox)
+            && (fieldColor->color() != field.color
+            || (field.type == PageView::FormField::Type::Text
+                ? fieldFont->currentText() != field.fontFamily : mark != field.checkMark));
+        QStringList labels, values;
+        if (dropdown || radio || list) {
+            for (int i = 0; i < optionList->count(); ++i) {
+                labels.append(optionList->item(i)->text());
+                values.append(optionList->item(i)->data(Qt::UserRole).toString());
+            }
+        }
+        const bool hasDefault = defaultChoice->currentIndex() > 0;
+        const QString defaultValue = defaultChoice->currentData().toString();
+        const int defaultIndex = hasDefault ? values.indexOf(defaultValue) : -1;
+        const bool defaultChanged = (dropdown || radio || list)
+            && (field.hasDefaultValue != hasDefault
+                || (hasDefault && field.defaultValue != defaultValue));
+        const bool multiSelect = list && selectionMode->currentData().toBool();
+        const bool optionsChanged = (dropdown || list)
+            && (labels != field.options || values != field.optionValues || defaultChanged
+                || (list && multiSelect != field.multiSelect));
+        const QString option = radioOption->text() == field.radioOption
+                                   ? field.radioOption : radioOption->text().trimmed();
+        const bool radioChanged = radio
+            && (nameChanged || option != field.radioOption || defaultChanged);
+        if (!nameChanged && !widthChanged && !heightChanged && !styleChanged && !optionsChanged
+            && !radioChanged)
+            return;
+        if ((optionsChanged || radioChanged) && hasDefault && defaultIndex < 0) {
+            QMessageBox::warning(this, radio ? "Radio options" : "Form options",
+                                 "Choose an available default option or select No default.");
+            return;
+        }
+        if (optionsChanged && !field.value.isEmpty() && !values.contains(field.value)
+            && !list
+            && QMessageBox::warning(this, "Remove selected option",
+                                    "The current selection will be cleared. Continue?",
+                                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                   != QMessageBox::Yes)
+            return;
+        if (list && optionsChanged) {
+            int remaining = 0;
+            bool removed = false;
+            for (const QString &value : field.selectedValues) {
+                if (values.contains(value))
+                    ++remaining;
+                else
+                    removed = true;
+            }
+            if ((removed || (!multiSelect && remaining > 1))
+                && QMessageBox::warning(this, "Change list box selection",
+                                        "Some current selections will be cleared. Continue?",
+                                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                       != QMessageBox::Yes)
+                return;
+        }
+        if (widthChanged || heightChanged) {
+            const QVector<QSizeF> pageSizes = m_view->pageSizes();
+            if (bounds.width() < 6 || bounds.height() < 6 || page >= pageSizes.size()
+                || bounds.right() > pageSizes[page].width()
+                || bounds.bottom() > pageSizes[page].height()) {
+                QMessageBox::warning(this, "Edit form field failed",
+                                     "The field must be at least 6 points wide and high and fit on the page.");
+                return;
+            }
+        }
+        EditOperationGuard operation(this);
+        if ((radioChanged && !m_editor->setRadioButtonProperties(page, field.widgetIndex, name,
+                                                                  option, hasDefault ? defaultValue : QString()))
+            || (nameChanged && !radio && !m_editor->renameFormField(page, field.widgetIndex, name))
+            || ((widthChanged || heightChanged)
+                && !m_editor->setFormFieldBounds(page, field.widgetIndex, bounds))
+            || (styleChanged && !m_editor->setFormFieldStyle(page, field.widgetIndex,
+                                                              fieldFont->currentText(),
+                                                              fieldColor->color(), mark))
+            || (optionsChanged && !m_editor->setFormFieldOptions(page, field.widgetIndex,
+                                                                   labels, values, defaultIndex,
+                                                                   multiSelect))) {
+            const QString error = m_editor->lastError();
+            if (reopenEditor(m_history.current())) {
+                m_addFormFieldAction->setChecked(true);
+                QMessageBox::warning(this, "Edit form field failed", error);
+            } else {
+                QMessageBox::warning(this, "Edit form field failed",
+                                     error + "\nCould not restore the document.");
+            }
+            updateActions();
+            return;
+        }
+        if (radioChanged) {
+            if (refreshAfterEdit(page, {}, m_view->pageSizes())) {
+                m_addFormFieldAction->setChecked(true);
+                m_view->selectFormField(page, name, field.radioValue);
+            }
+        } else if (refreshAfterPageEdit({ page }, page)) {
+            m_view->selectFormField(page, name, field.radioValue);
+        }
+    });
+    formPageLayout->addWidget(formGroup);
+    formPageLayout->addStretch();
+    stack->addWidget(formPage);
 
     auto *scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
@@ -1309,6 +2000,8 @@ void MainWindow::setupToolsPane()
             page = kToolsPageImage;
         else if (m_esignAction->isChecked())
             page = kToolsPageESign;
+        else if (m_addFormFieldAction->isChecked())
+            page = kToolsPageFormField;
         else if (m_redactAction->isChecked() || m_view->hasRedactionAreas())
             page = kToolsPageRedaction;
 
@@ -1328,7 +2021,7 @@ void MainWindow::setupToolsPane()
         textGroup->setEnabled(typing);
     };
 
-    for (QAction *action : { m_addTextAction, m_drawAction, m_redactAction,
+    for (QAction *action : { m_addTextAction, m_addFormFieldAction, m_drawAction, m_redactAction,
                              m_reconstructAction, m_esignAction }) {
         connect(action, &QAction::toggled, this, [updatePane, showForTool](bool on) {
             updatePane();
@@ -1339,8 +2032,12 @@ void MainWindow::setupToolsPane()
     connect(m_esignAction, &QAction::toggled, this, [this](bool on) {
         if (on)
             refreshESignatureList();
+        else
+            clearSignatureFieldTarget();
     });
     connect(m_view, &PageView::redactionToolChanged, this,
+            [updatePane](bool) { updatePane(); });
+    connect(m_view, &PageView::formFieldToolChanged, this,
             [updatePane](bool) { updatePane(); });
     connect(m_view, &PageView::imagePlacementStateChanged, this,
             [updatePane](bool, bool) { updatePane(); });

@@ -781,6 +781,14 @@ bool PdfEditor::cacheSelectionTextPage(int pageIndex)
     return true;
 }
 
+static void countSignedSignatureFields(fz_context *ctx, pdf_obj *field, void *arg,
+                                       pdf_obj **inherited)
+{
+    pdf_obj *value = pdf_dict_get_inheritable(ctx, field, PDF_NAME(V));
+    if (pdf_name_eq(ctx, inherited[0], PDF_NAME(Sig)) && value && !pdf_is_null(ctx, value))
+        ++*static_cast<int *>(arg);
+}
+
 bool PdfEditor::open(const QString &path, const QString &password)
 {
     close();
@@ -806,7 +814,11 @@ bool PdfEditor::open(const QString &path, const QString &password)
         if (fz_needs_password(m_ctx, &doc->super)
             && !fz_authenticate_password(m_ctx, &doc->super, cPass))
             fz_throw(m_ctx, FZ_ERROR_GENERIC, "Incorrect or missing password");
-        signatureCount = pdf_count_signatures(m_ctx, doc);
+        pdf_obj *fields = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, doc), "Root/AcroForm/Fields");
+        pdf_obj *names[] = { PDF_NAME(FT), nullptr };
+        pdf_obj *inherited[] = { nullptr, nullptr };
+        pdf_walk_tree(m_ctx, fields, PDF_NAME(Kids), countSignedSignatureFields, nullptr,
+                      &signatureCount, names, inherited);
     }
     fz_catch(m_ctx)
     {
@@ -2516,6 +2528,318 @@ bool PdfEditor::deleteImageStamp(int pageIndex, const QString &id)
     return found;
 }
 
+static float formFieldFontSize(fz_context *ctx, pdf_document *doc, pdf_obj *field)
+{
+    pdf_obj *appearance = pdf_dict_get_inheritable(ctx, field, PDF_NAME(DA));
+    if (!appearance)
+        appearance = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/AcroForm/DA");
+    if (!appearance)
+        return 12.0f;
+    const char *font = nullptr;
+    float size = 12.0f;
+    int colorComponents = 0;
+    float color[4] = {};
+    pdf_parse_default_appearance(ctx, pdf_to_str_buf(ctx, appearance), &font, &size,
+                                 &colorComponents, color);
+    return size;
+}
+
+static void readFormFieldStyle(fz_context *ctx, pdf_document *doc, pdf_obj *object,
+                               PdfEditor::FormField *field)
+{
+    pdf_obj *appearance = pdf_dict_get_inheritable(ctx, object, PDF_NAME(DA));
+    if (!appearance)
+        appearance = pdf_dict_getp(ctx, pdf_trailer(ctx, doc), "Root/AcroForm/DA");
+    if (appearance) {
+        char font[128] = {};
+        float size = 0;
+        int n = 0;
+        float color[4] = {};
+        pdf_parse_default_appearance_unmapped(ctx, pdf_to_str_buf(ctx, appearance),
+                                               font, sizeof(font), &size, &n, color);
+        const QString name = QString::fromLatin1(font);
+        field->fontFamily = AnnotationFonts::family(name);
+        if (n == 1)
+            field->color = QColor::fromRgbF(qBound(0.0f, color[0], 1.0f), qBound(0.0f, color[0], 1.0f), qBound(0.0f, color[0], 1.0f));
+        else if (n == 3)
+            field->color = QColor::fromRgbF(qBound(0.0f, color[0], 1.0f), qBound(0.0f, color[1], 1.0f), qBound(0.0f, color[2], 1.0f));
+        else if (n == 4)
+            field->color = QColor::fromCmykF(qBound(0.0f, color[0], 1.0f), qBound(0.0f, color[1], 1.0f), qBound(0.0f, color[2], 1.0f), qBound(0.0f, color[3], 1.0f));
+    }
+    const char *caption = pdf_to_text_string(ctx, pdf_dict_getp(ctx, object, "MK/CA"));
+    if (caption && std::strcmp(caption, "8") == 0)
+        field->checkMark = PdfEditor::CheckMark::Cross;
+    else if (caption && std::strcmp(caption, "n") == 0)
+        field->checkMark = PdfEditor::CheckMark::Shade;
+}
+
+static pdf_obj *editableRadioParent(fz_context *ctx, pdf_obj *object)
+{
+    pdf_obj *parent = pdf_dict_get(ctx, object, PDF_NAME(Parent));
+    if (!parent || !pdf_to_bool(ctx, pdf_dict_gets(ctx, parent, "PDFatHomeRadioGroup"))
+        || pdf_dict_get(ctx, parent, PDF_NAME(Parent)))
+        return nullptr;
+    return parent;
+}
+
+static void readRadioGroup(fz_context *ctx, pdf_obj *object, PdfEditor::FormField *field)
+{
+    pdf_obj *parent = editableRadioParent(ctx, object);
+    if (!parent)
+        return;
+    field->editableRadioGroup = true;
+    field->radioOption = QString::fromUtf8(pdf_dict_get_text_string(ctx, object, PDF_NAME(TU)));
+    field->radioValue = QString::fromUtf8(pdf_to_name(ctx, pdf_button_field_on_state(ctx, object)));
+    pdf_obj *kids = pdf_dict_get(ctx, parent, PDF_NAME(Kids));
+    for (int i = 0; i < pdf_array_len(ctx, kids); ++i) {
+        pdf_obj *kid = pdf_array_get(ctx, kids, i);
+        field->options.append(QString::fromUtf8(pdf_dict_get_text_string(ctx, kid, PDF_NAME(TU))));
+        field->optionValues.append(QString::fromUtf8(pdf_to_name(ctx, pdf_button_field_on_state(ctx, kid))));
+    }
+    pdf_obj *dv = pdf_dict_get(ctx, parent, PDF_NAME(DV));
+    field->hasDefaultValue = pdf_is_name(ctx, dv) && !pdf_name_eq(ctx, dv, PDF_NAME(Off));
+    if (field->hasDefaultValue)
+        field->defaultValue = QString::fromUtf8(pdf_to_name(ctx, dv));
+}
+
+static void readListBox(fz_context *ctx, pdf_obj *object, PdfEditor::FormField *field)
+{
+    field->editableListBox = pdf_to_bool(ctx, pdf_dict_gets(ctx, object, "PDFatHomeListBox"));
+    field->multiSelect = (pdf_field_flags(ctx, object) & PDF_CH_FIELD_IS_MULTI_SELECT) != 0;
+    field->listTopIndex = qMax(0, pdf_dict_get_int(ctx, object, PDF_NAME(TI)));
+    pdf_obj *value = pdf_dict_get_inheritable(ctx, object, PDF_NAME(V));
+    if (pdf_is_string(ctx, value)) {
+        field->selectedValues.append(QString::fromUtf8(pdf_to_text_string(ctx, value)));
+    } else if (pdf_is_array(ctx, value)) {
+        for (int i = 0; i < pdf_array_len(ctx, value); ++i)
+            field->selectedValues.append(QString::fromUtf8(
+                pdf_to_text_string(ctx, pdf_array_get(ctx, value, i))));
+    }
+}
+
+static bool fillableSignatureField(fz_context *ctx, pdf_obj *object)
+{
+    pdf_obj *value = pdf_dict_get_inheritable(ctx, object, PDF_NAME(V));
+    return (!value || pdf_is_null(ctx, value))
+           && !pdf_dict_get(ctx, object, PDF_NAME(Parent))
+           && !pdf_dict_get(ctx, object, PDF_NAME(Kids))
+           && !pdf_dict_get(ctx, object, PDF_NAME(A))
+           && !pdf_dict_get(ctx, object, PDF_NAME(AA))
+           && !pdf_dict_get(ctx, object, PDF_NAME(Lock));
+}
+
+static bool editableSignatureField(fz_context *ctx, pdf_obj *object)
+{
+    return pdf_to_bool(ctx, pdf_dict_gets(ctx, object, "PDFatHomeSignatureField"))
+           && fillableSignatureField(ctx, object);
+}
+
+static void updateSignatureAppearance(fz_context *ctx, pdf_document *doc, pdf_annot *widget)
+{
+    pdf_obj *object = pdf_annot_obj(ctx, widget);
+    pdf_obj *imageObject = pdf_dict_gets(ctx, object, "PDFatHomeSignatureImage");
+    if (!imageObject)
+        return;
+    fz_image *image = nullptr;
+    pdf_obj *resources = nullptr;
+    pdf_obj *appearance = nullptr;
+    fz_buffer *buffer = nullptr;
+    fz_var(image);
+    fz_var(resources);
+    fz_var(appearance);
+    fz_var(buffer);
+    fz_try(ctx)
+    {
+        image = pdf_load_image(ctx, doc, imageObject);
+        const fz_rect rect = pdf_annot_rect(ctx, widget);
+        const float width = std::abs(rect.x1 - rect.x0);
+        const float height = std::abs(rect.y1 - rect.y0);
+        if (width <= 0 || height <= 0 || image->w <= 0 || image->h <= 0)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid signature image or field bounds");
+        const float scale = qMin(width / image->w, height / image->h);
+        const float imageWidth = image->w * scale;
+        const float imageHeight = image->h * scale;
+        const fz_rect box = fz_make_rect(0, 0, width, height);
+        const int rotation = pdf_dict_get_int(ctx, pdf_dict_get(ctx, object, PDF_NAME(MK)),
+                                              PDF_NAME(R));
+        resources = pdf_new_dict(ctx, doc, 1);
+        pdf_dict_puts(ctx, pdf_dict_put_dict(ctx, resources, PDF_NAME(XObject), 1),
+                      "Signature", imageObject);
+        buffer = fz_new_buffer(ctx, 128);
+        fz_append_printf(ctx, buffer, "q %g 0 0 %g %g %g cm /Signature Do Q\n",
+                         imageWidth, imageHeight, (width - imageWidth) / 2,
+                         (height - imageHeight) / 2);
+        appearance = pdf_new_xobject(ctx, doc, box, fz_rotate(float(rotation)),
+                                     resources, buffer);
+        pdf_dict_putp(ctx, object, "AP/N", appearance);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_image(ctx, image);
+        pdf_drop_obj(ctx, resources);
+        pdf_drop_obj(ctx, appearance);
+        fz_drop_buffer(ctx, buffer);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
+static pdf_annot *signatureStamp(fz_context *ctx, pdf_page *page, pdf_obj *field)
+{
+    pdf_obj *reference = pdf_dict_gets(ctx, field, "PDFatHomeVisualStamp");
+    if (!reference) {
+        if (pdf_to_bool(ctx, pdf_dict_gets(ctx, field, "PDFatHomeVisualSignature")))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "The visual signature annotation is missing");
+        return nullptr;
+    }
+    for (pdf_annot *stamp = pdf_first_annot(ctx, page); stamp;
+         stamp = pdf_next_annot(ctx, stamp)) {
+        pdf_obj *stampObject = pdf_annot_obj(ctx, stamp);
+        if (pdf_objcmp(ctx, stampObject, reference) == 0
+            && pdf_annot_type(ctx, stamp) == PDF_ANNOT_STAMP
+            && pdf_objcmp(ctx, pdf_dict_gets(ctx, stampObject, "PDFatHomeSignatureOwner"),
+                          field) == 0
+            && !(pdf_annot_flags(ctx, stamp) & PDF_ANNOT_IS_LOCKED))
+            return stamp;
+    }
+    fz_throw(ctx, FZ_ERROR_FORMAT, "The visual signature annotation is missing");
+}
+
+static void positionSignatureStamp(fz_context *ctx, pdf_document *doc, pdf_page *page,
+                                   pdf_annot *widget)
+{
+    pdf_obj *object = pdf_annot_obj(ctx, widget);
+    pdf_annot *stamp = signatureStamp(ctx, page, object);
+    if (!stamp)
+        return;
+    fz_image *image = nullptr;
+    fz_var(image);
+    fz_try(ctx)
+    {
+        image = pdf_load_image(ctx, doc, pdf_dict_gets(ctx, object, "PDFatHomeSignatureImage"));
+        const fz_rect rect = pdf_annot_rect(ctx, widget);
+        const float width = rect.x1 - rect.x0, height = rect.y1 - rect.y0;
+        if (width <= 0 || height <= 0 || image->w <= 0 || image->h <= 0)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid signature image or field bounds");
+        const float scale = qMin(width / image->w, height / image->h);
+        const float w = image->w * scale, h = image->h * scale;
+        pdf_set_annot_rect(ctx, stamp, fz_make_rect(
+            rect.x0 + (width - w) / 2, rect.y0 + (height - h) / 2,
+            rect.x0 + (width + w) / 2, rect.y0 + (height + h) / 2));
+        updateSignatureAppearance(ctx, doc, stamp);
+    }
+    fz_always(ctx)
+        fz_drop_image(ctx, image);
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
+bool PdfEditor::setSignatureFieldImage(int pageIndex, int widgetIndex, const QByteArray &imageData)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0 || imageData.isEmpty()
+        || m_hasDigitalSignatures) {
+        m_error = "Invalid signature field, image, or document state.";
+        return false;
+    }
+    pdf_page *page = nullptr;
+    fz_buffer *buffer = nullptr;
+    fz_image *image = nullptr;
+    pdf_obj *imageObject = nullptr;
+    pdf_annot *stamp = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(buffer);
+    fz_var(image);
+    fz_var(imageObject);
+    fz_var(stamp);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        if (pdf_array_len(m_ctx, pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc),
+                                               "Root/AcroForm/CO")) > 0)
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing calculated forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            if (pdf_widget_type(m_ctx, widget) != PDF_WIDGET_TYPE_SIGNATURE
+                || !fillableSignatureField(m_ctx, object))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Only standalone unsigned signature fields without actions or locks are supported");
+            if (pdf_widget_is_readonly(m_ctx, widget)
+                || (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked or read-only");
+            pdf_annot *oldStamp = signatureStamp(m_ctx, page, object);
+            buffer = fz_new_buffer_from_copied_data(
+                m_ctx, reinterpret_cast<const unsigned char *>(imageData.constData()),
+                size_t(imageData.size()));
+            image = fz_new_image_from_buffer(m_ctx, buffer);
+            imageObject = pdf_add_image(m_ctx, m_doc, image);
+            pdf_dict_puts(m_ctx, object, "PDFatHomeSignatureImage", imageObject);
+            pdf_dict_puts(m_ctx, object, "PDFatHomeVisualSignature", PDF_TRUE);
+            const int pageRotation = pdf_dict_get_inheritable_int(
+                m_ctx, pdf_lookup_page_obj(m_ctx, m_doc, pageIndex), PDF_NAME(Rotate));
+            const int normalizedRotation = ((pageRotation % 360) + 360) % 360;
+            const int rotation = (90 * ((normalizedRotation + 45) / 90)) % 360;
+            pdf_obj *widgetMk = pdf_dict_get(m_ctx, object, PDF_NAME(MK));
+            if (!widgetMk)
+                widgetMk = pdf_dict_put_dict(m_ctx, object, PDF_NAME(MK), 1);
+            pdf_dict_put_int(m_ctx, widgetMk, PDF_NAME(R), rotation);
+            updateSignatureAppearance(m_ctx, m_doc, widget);
+            if (oldStamp) {
+                pdf_delete_annot(m_ctx, page, oldStamp);
+            } else {
+                pdf_dict_puts_drop(m_ctx, object, "PDFatHomeOriginalFlags",
+                                   pdf_new_int(m_ctx, pdf_annot_flags(m_ctx, widget)));
+            }
+            stamp = pdf_create_annot(m_ctx, page, PDF_ANNOT_STAMP);
+            const fz_rect rect = pdf_annot_rect(m_ctx, widget);
+            pdf_set_annot_rect(m_ctx, stamp, rect);
+            pdf_set_annot_stamp_image(m_ctx, stamp, image);
+            pdf_set_annot_rect(m_ctx, stamp, rect);
+            pdf_update_annot(m_ctx, stamp);
+            pdf_obj *stampObject = pdf_annot_obj(m_ctx, stamp);
+            pdf_dict_puts(m_ctx, stampObject, "PDFatHomeSignatureImage", imageObject);
+            pdf_dict_puts(m_ctx, stampObject, "PDFatHomeSignatureOwner", object);
+            if (rotation)
+                pdf_dict_put_int(m_ctx, pdf_dict_put_dict(m_ctx, stampObject, PDF_NAME(MK), 1),
+                                 PDF_NAME(R), rotation);
+            pdf_dict_puts(m_ctx, object, "PDFatHomeVisualStamp", pdf_annot_obj(m_ctx, stamp));
+            positionSignatureStamp(m_ctx, m_doc, page, widget);
+            // MuPDF replaces unsigned signature appearances with its own placeholder.
+            const int flags = pdf_annot_flags(m_ctx, widget);
+            pdf_set_annot_flags(m_ctx, widget, (flags | PDF_ANNOT_IS_NO_VIEW) & ~PDF_ANNOT_IS_PRINT);
+            break;
+        }
+    }
+    fz_always(m_ctx)
+    {
+        pdf_drop_obj(m_ctx, imageObject);
+        pdf_drop_annot(m_ctx, stamp);
+        fz_drop_image(m_ctx, image);
+        fz_drop_buffer(m_ctx, buffer);
+        pdf_drop_page(m_ctx, page);
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That signature field could not be found.";
+        return false;
+    }
+    clearSelectionTextCache();
+    return true;
+}
+
 bool PdfEditor::formFieldsOnPage(int pageIndex, QVector<FormField> *fields)
 {
     m_error.clear();
@@ -2566,14 +2890,21 @@ bool PdfEditor::formFieldsOnPage(int pageIndex, QVector<FormField> *fields)
             case PDF_WIDGET_TYPE_RADIOBUTTON: field.type = FormFieldType::RadioButton; break;
             case PDF_WIDGET_TYPE_COMBOBOX:    field.type = FormFieldType::ComboBox; break;
             case PDF_WIDGET_TYPE_LISTBOX:     field.type = FormFieldType::ListBox; break;
+            case PDF_WIDGET_TYPE_SIGNATURE:   field.type = FormFieldType::Signature; break;
             default: continue;
             }
 
             const fz_rect bounds = pdf_bound_widget(m_ctx, widget);
             field.bounds = QRectF(QPointF(bounds.x0, bounds.y0),
                                   QPointF(bounds.x1, bounds.y1)).normalized();
+            const fz_rect editBounds = pdf_annot_rect(m_ctx, widget);
+            field.editBounds = QRectF(QPointF(editBounds.x0, editBounds.y0),
+                                      QPointF(editBounds.x1, editBounds.y1)).normalized();
             field.widgetIndex = widgetIndex;
             pdf_obj *fieldObject = pdf_annot_obj(m_ctx, widget);
+            readFormFieldStyle(m_ctx, m_doc, fieldObject, &field);
+            if (field.type == FormFieldType::Text)
+                field.fontSize = formFieldFontSize(m_ctx, m_doc, fieldObject);
             fieldName = pdf_load_field_name(m_ctx, fieldObject);
             field.name = fieldName ? QString::fromUtf8(fieldName) : QString();
             if (fieldName) {
@@ -2590,14 +2921,28 @@ bool PdfEditor::formFieldsOnPage(int pageIndex, QVector<FormField> *fields)
             field.password = (flags & PDF_TX_FIELD_IS_PASSWORD) != 0;
             field.editableChoice = field.type == FormFieldType::ComboBox
                                    && (flags & PDF_CH_FIELD_IS_EDIT) != 0;
+            if (field.type == FormFieldType::Signature) {
+                field.editableSignature = editableSignatureField(m_ctx, fieldObject);
+                field.fillableSignature = fillableSignatureField(m_ctx, fieldObject);
+                field.visualSignature = pdf_to_bool(
+                    m_ctx, pdf_dict_gets(m_ctx, fieldObject, "PDFatHomeVisualSignature"));
+            }
 
             if (field.type == FormFieldType::CheckBox
                 || field.type == FormFieldType::RadioButton) {
                 pdf_obj *onState = pdf_button_field_on_state(m_ctx, fieldObject);
                 const char *onValue = pdf_to_name(m_ctx, onState);
                 field.checked = value && onValue && std::strcmp(value, onValue) == 0;
+                if (field.type == FormFieldType::RadioButton)
+                    readRadioGroup(m_ctx, fieldObject, &field);
             } else if (field.type == FormFieldType::ComboBox
                        || field.type == FormFieldType::ListBox) {
+                if (field.type == FormFieldType::ListBox)
+                    readListBox(m_ctx, fieldObject, &field);
+                pdf_obj *defaultValue = pdf_dict_get_inheritable(m_ctx, fieldObject, PDF_NAME(DV));
+                field.hasDefaultValue = defaultValue && pdf_is_string(m_ctx, defaultValue);
+                if (field.hasDefaultValue)
+                    field.defaultValue = QString::fromUtf8(pdf_to_text_string(m_ctx, defaultValue));
                 const int optionCount = pdf_choice_field_option_count(m_ctx, fieldObject);
                 for (int i = 0; i < optionCount; ++i) {
                     const char *labelValue = pdf_choice_field_option(m_ctx, fieldObject, 0, i);
@@ -2617,12 +2962,1428 @@ bool PdfEditor::formFieldsOnPage(int pageIndex, QVector<FormField> *fields)
         m_error = QString::fromUtf8(fz_caught_message(m_ctx));
         succeeded = 0;
     }
-
     if (fieldName)
         fz_free(m_ctx, fieldName);
     if (page)
         pdf_drop_page(m_ctx, page);
     return succeeded != 0;
+}
+
+bool PdfEditor::radioGroupNames(QStringList *names)
+{
+    m_error.clear();
+    if (!m_doc || !names) {
+        m_error = "No document or group list was provided.";
+        return false;
+    }
+    names->clear();
+    fz_try(m_ctx)
+    {
+        pdf_obj *fields = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/Fields");
+        for (int i = 0; i < pdf_array_len(m_ctx, fields); ++i) {
+            pdf_obj *group = pdf_array_get(m_ctx, fields, i);
+            if (pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, group, "PDFatHomeRadioGroup")))
+                names->append(QString::fromUtf8(pdf_dict_get_text_string(m_ctx, group, PDF_NAME(T))));
+        }
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    return true;
+}
+
+bool PdfEditor::addRadioButton(int pageIndex, const QRectF &bounds, const QString &group,
+                               const QString &option, QString *optionValue,
+                               bool *documentMayHaveChanged)
+{
+    m_error.clear();
+    if (documentMayHaveChanged)
+        *documentMayHaveChanged = false;
+    if (!m_doc || !optionValue || pageIndex < 0 || !bounds.isValid()
+        || bounds.width() < 6 || bounds.height() < 6 || group.trimmed().isEmpty()
+        || group.contains(QLatin1Char('.')) || group.contains(QChar::Null)
+        || option.trimmed().isEmpty() || option.contains(QChar::Null)) {
+        m_error = "Enter a group name without periods, a nonempty option, and a valid area.";
+        return false;
+    }
+    const QByteArray groupName = group.toUtf8();
+    const QByteArray optionName = option.toUtf8();
+    pdf_page *page = nullptr;
+    pdf_annot *widget = nullptr;
+    pdf_obj *newGroup = nullptr;
+    char state[64] = {};
+    fz_var(page);
+    fz_var(widget);
+    fz_var(newGroup);
+    fz_try(m_ctx)
+    {
+        pdf_obj *root = pdf_dict_get(m_ctx, pdf_trailer(m_ctx, m_doc), PDF_NAME(Root));
+        pdf_obj *form = pdf_dict_get(m_ctx, root, PDF_NAME(AcroForm));
+        if (form && (!pdf_is_dict(m_ctx, form) || pdf_dict_get(m_ctx, form, PDF_NAME(XFA))))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Adding fields to this form is not supported");
+        pdf_obj *fields = form ? pdf_dict_get(m_ctx, form, PDF_NAME(Fields)) : nullptr;
+        if (fields && !pdf_is_array(m_ctx, fields))
+            fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm fields array");
+        pdf_obj *parent = fields ? pdf_lookup_field(m_ctx, fields, groupName.constData()) : nullptr;
+        if (parent && !pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, parent, "PDFatHomeRadioGroup")))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "That field name is already in use");
+        pdf_obj *kids = parent ? pdf_dict_get(m_ctx, parent, PDF_NAME(Kids)) : nullptr;
+        if (parent && !pdf_is_array(m_ctx, kids))
+            fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid radio group");
+        pdf_obj *order = pdf_dict_get(m_ctx, form, PDF_NAME(CO));
+        if (parent && pdf_array_find(m_ctx, order, parent) >= 0)
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing calculated radio groups is not supported");
+        int next = 1;
+        for (int i = 0; i < pdf_array_len(m_ctx, kids); ++i) {
+            pdf_obj *kid = pdf_array_get(m_ctx, kids, i);
+            if (pdf_dict_get_int(m_ctx, kid, PDF_NAME(F)) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "A button in this group is locked");
+            if (option == QString::fromUtf8(pdf_dict_get_text_string(m_ctx, kid, PDF_NAME(TU))))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "That option already exists in this group");
+        }
+        do {
+            fz_snprintf(state, sizeof(state), "Option%d", next++);
+            int i = 0;
+            for (; i < pdf_array_len(m_ctx, kids); ++i) {
+                if (std::strcmp(pdf_to_name(m_ctx, pdf_button_field_on_state(
+                                    m_ctx, pdf_array_get(m_ctx, kids, i))), state) == 0)
+                    break;
+            }
+            if (i == pdf_array_len(m_ctx, kids))
+                break;
+        } while (true);
+        if (documentMayHaveChanged)
+            *documentMayHaveChanged = true;
+        if (!form) form = pdf_dict_put_dict(m_ctx, root, PDF_NAME(AcroForm), 1);
+        if (!fields) fields = pdf_dict_put_array(m_ctx, form, PDF_NAME(Fields), 1);
+        if (!parent) {
+            newGroup = pdf_add_object_drop(m_ctx, m_doc, pdf_new_dict(m_ctx, m_doc, 5));
+            parent = newGroup;
+            pdf_dict_put(m_ctx, parent, PDF_NAME(FT), PDF_NAME(Btn));
+            pdf_dict_put_int(m_ctx, parent, PDF_NAME(Ff),
+                             PDF_BTN_FIELD_IS_RADIO | PDF_BTN_FIELD_IS_NO_TOGGLE_TO_OFF);
+            pdf_dict_put_text_string(m_ctx, parent, PDF_NAME(T), groupName.constData());
+            pdf_dict_puts(m_ctx, parent, "PDFatHomeRadioGroup", PDF_TRUE);
+            pdf_dict_put(m_ctx, parent, PDF_NAME(V), PDF_NAME(Off));
+            kids = pdf_dict_put_array(m_ctx, parent, PDF_NAME(Kids), 1);
+            pdf_array_push(m_ctx, fields, parent);
+        }
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        widget = pdf_create_annot_raw(m_ctx, page, PDF_ANNOT_WIDGET);
+        pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+        pdf_dict_put(m_ctx, object, PDF_NAME(Parent), parent);
+        pdf_dict_put_text_string(m_ctx, object, PDF_NAME(TU), optionName.constData());
+        pdf_dict_put_int(m_ctx, object, PDF_NAME(F), PDF_ANNOT_IS_PRINT);
+        pdf_set_annot_rect(m_ctx, widget, fz_make_rect(float(bounds.left()), float(bounds.top()),
+                                                       float(bounds.right()), float(bounds.bottom())));
+        pdf_set_annot_border_width(m_ctx, widget, 1);
+        pdf_obj *mk = pdf_dict_put_dict(m_ctx, object, PDF_NAME(MK), 2);
+        const int rotation = pdf_dict_get_inheritable_int(
+            m_ctx, pdf_lookup_page_obj(m_ctx, m_doc, pageIndex), PDF_NAME(Rotate));
+        const int normalized = ((rotation % 360) + 360) % 360;
+        const int widgetRotation = (90 * ((normalized + 45) / 90)) % 360;
+        if (widgetRotation)
+            pdf_dict_put_int(m_ctx, mk, PDF_NAME(R), widgetRotation);
+        pdf_array_push_real(m_ctx, pdf_dict_put_array(m_ctx, mk, PDF_NAME(BC), 1), 0);
+        pdf_dict_put_name(m_ctx, object, PDF_NAME(AS), state);
+        pdf_array_push(m_ctx, kids, object);
+        pdf_update_annot(m_ctx, widget);
+        pdf_dict_put(m_ctx, object, PDF_NAME(AS), PDF_NAME(Off));
+    }
+    fz_always(m_ctx)
+    {
+        pdf_drop_obj(m_ctx, newGroup);
+        pdf_drop_annot(m_ctx, widget);
+        pdf_drop_page(m_ctx, page);
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    *optionValue = QString::fromLatin1(state);
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::setRadioButtonProperties(int pageIndex, int widgetIndex, const QString &group,
+                                        const QString &option, const QString &defaultValue)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0 || group.trimmed().isEmpty()
+        || group.contains(QLatin1Char('.')) || group.contains(QChar::Null)
+        || option.trimmed().isEmpty() || option.contains(QChar::Null)
+        || defaultValue.contains(QChar::Null)) {
+        m_error = "Enter a group name without periods and a nonempty option.";
+        return false;
+    }
+    const QByteArray groupName = group.toUtf8();
+    const QByteArray optionName = option.toUtf8();
+    const QByteArray defaultName = defaultValue.toUtf8();
+    pdf_page *page = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            pdf_obj *parent = editableRadioParent(m_ctx, object);
+            if (pdf_widget_type(m_ctx, widget) != PDF_WIDGET_TYPE_RADIOBUTTON || !parent)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Only radio groups created by PDF@home can be edited");
+            pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/CO");
+            if (pdf_array_find(m_ctx, order, parent) >= 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing calculated radio groups is not supported");
+            pdf_obj *fields = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/Fields");
+            pdf_obj *existing = pdf_lookup_field(m_ctx, fields, groupName.constData());
+            if (existing && pdf_objcmp(m_ctx, existing, parent) != 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "That field name is already in use");
+            pdf_obj *kids = pdf_dict_get(m_ctx, parent, PDF_NAME(Kids));
+            bool validDefault = defaultValue.isEmpty();
+            for (int i = 0; i < pdf_array_len(m_ctx, kids); ++i) {
+                pdf_obj *kid = pdf_array_get(m_ctx, kids, i);
+                if (pdf_dict_get_int(m_ctx, kid, PDF_NAME(F)) & PDF_ANNOT_IS_LOCKED)
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "A button in this group is locked");
+                if (pdf_objcmp(m_ctx, kid, object) != 0
+                    && option == QString::fromUtf8(pdf_dict_get_text_string(m_ctx, kid, PDF_NAME(TU))))
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "That option already exists in this group");
+                if (defaultValue == QString::fromUtf8(pdf_to_name(m_ctx, pdf_button_field_on_state(m_ctx, kid))))
+                    validDefault = true;
+            }
+            if (!validDefault)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "The default option does not exist in this group");
+            const QString oldDefault = QString::fromUtf8(
+                pdf_to_name(m_ctx, pdf_dict_get(m_ctx, parent, PDF_NAME(DV))));
+            pdf_dict_put_text_string(m_ctx, parent, PDF_NAME(T), groupName.constData());
+            pdf_dict_put_text_string(m_ctx, object, PDF_NAME(TU), optionName.constData());
+            if (defaultValue.isEmpty()) {
+                pdf_dict_del(m_ctx, parent, PDF_NAME(DV));
+            } else {
+                pdf_dict_put_name(m_ctx, parent, PDF_NAME(DV), defaultName.constData());
+                if (oldDefault != defaultValue
+                    && pdf_name_eq(m_ctx, pdf_dict_get(m_ctx, parent, PDF_NAME(V)), PDF_NAME(Off))) {
+                    pdf_dict_put_name(m_ctx, parent, PDF_NAME(V), defaultName.constData());
+                    for (int i = 0; i < pdf_array_len(m_ctx, kids); ++i) {
+                        pdf_obj *kid = pdf_array_get(m_ctx, kids, i);
+                        pdf_dict_put(m_ctx, kid, PDF_NAME(AS),
+                                     std::strcmp(pdf_to_name(m_ctx, pdf_button_field_on_state(m_ctx, kid)),
+                                                 defaultName.constData()) == 0
+                                         ? pdf_button_field_on_state(m_ctx, kid) : PDF_NAME(Off));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    return true;
+}
+
+static void updateComboAppearance(fz_context *ctx, pdf_document *doc, pdf_annot *widget)
+{
+    pdf_obj *object = pdf_annot_obj(ctx, widget);
+    pdf_obj *originalValue = pdf_keep_obj(ctx, pdf_dict_get(ctx, object, PDF_NAME(V)));
+    pdf_obj *resources = nullptr;
+    pdf_obj *appearance = nullptr;
+    fz_buffer *buffer = nullptr;
+    fz_var(originalValue);
+    fz_var(resources);
+    fz_var(appearance);
+    fz_var(buffer);
+    fz_try(ctx)
+    {
+        const char *value = pdf_to_text_string(ctx, originalValue);
+        const int count = pdf_choice_field_option_count(ctx, object);
+        for (int i = 0; originalValue && i < count; ++i) {
+            const char *exportValue = pdf_choice_field_option(ctx, object, 1, i);
+            if (exportValue && std::strcmp(value, exportValue) == 0) {
+                const char *label = pdf_choice_field_option(ctx, object, 0, i);
+                pdf_dict_put_text_string(ctx, object, PDF_NAME(V), label ? label : "");
+                break;
+            }
+        }
+        pdf_annot_request_resynthesis(ctx, widget);
+        pdf_update_annot(ctx, widget);
+        if (originalValue)
+            pdf_dict_put(ctx, object, PDF_NAME(V), originalValue);
+        else
+            pdf_dict_del(ctx, object, PDF_NAME(V));
+
+        pdf_obj *base = pdf_dict_getp(ctx, object, "AP/N");
+        if (!base || !pdf_is_stream(ctx, base))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Could not generate dropdown appearance");
+        const fz_rect box = pdf_dict_get_rect(ctx, base, PDF_NAME(BBox));
+        const fz_matrix matrix = pdf_to_matrix(ctx, pdf_dict_get(ctx, base, PDF_NAME(Matrix)));
+        const float width = box.x1 - box.x0, height = box.y1 - box.y0;
+        if (width <= 0 || height <= 0
+            || std::abs(matrix.a * matrix.d - matrix.b * matrix.c) < 0.000001f)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid dropdown appearance bounds");
+        const fz_matrix inverse = fz_invert_matrix(matrix);
+        const float arrowWidth = qMin(width * .3f, qMin(height * .85f, 18.0f));
+        const float left = box.x1 - arrowWidth;
+        const float cx = (left + box.x1) / 2;
+        const float cy = (box.y0 + box.y1) / 2;
+        const float arrow = qMin(arrowWidth * .25f, height * .16f);
+        resources = pdf_new_dict(ctx, doc, 1);
+        pdf_obj *xobjects = pdf_dict_put_dict(ctx, resources, PDF_NAME(XObject), 1);
+        pdf_dict_puts(ctx, xobjects, "Base", base);
+        buffer = fz_new_buffer(ctx, 256);
+        fz_append_printf(ctx, buffer,
+                         "q %g %g %g %g %g %g cm /Base Do Q\n"
+                         "q 0.94 g %g %g %g %g re f 0.5 G 0.5 w "
+                         "%g %g m %g %g l S 0 g %g %g m %g %g l %g %g l h f Q\n",
+                         inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f,
+                         left, box.y0 + 1, arrowWidth - 1, qMax(0.0f, height - 2),
+                         left, box.y0 + 1, left, box.y1 - 1,
+                         cx - arrow, cy + arrow * .5f, cx + arrow, cy + arrow * .5f,
+                         cx, cy - arrow * .6f);
+        appearance = pdf_new_xobject(ctx, doc, box, matrix, resources, buffer);
+        pdf_dict_put(ctx, pdf_dict_get(ctx, object, PDF_NAME(AP)), PDF_NAME(N), appearance);
+    }
+    fz_always(ctx)
+    {
+        if (originalValue)
+            pdf_dict_put(ctx, object, PDF_NAME(V), originalValue);
+        else
+            pdf_dict_del(ctx, object, PDF_NAME(V));
+        pdf_drop_obj(ctx, originalValue);
+        pdf_drop_obj(ctx, appearance);
+        pdf_drop_obj(ctx, resources);
+        fz_drop_buffer(ctx, buffer);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
+static void setListBoxSelection(fz_context *ctx, pdf_obj *object,
+                                const QStringList &options, const QStringList &selected,
+                                bool multiSelect)
+{
+    pdf_dict_del(ctx, object, PDF_NAME(V));
+    pdf_dict_del(ctx, object, PDF_NAME(I));
+    if (selected.isEmpty())
+        return;
+    if (multiSelect) {
+        pdf_obj *values = pdf_dict_put_array(ctx, object, PDF_NAME(V), selected.size());
+        pdf_obj *indices = pdf_dict_put_array(ctx, object, PDF_NAME(I), selected.size());
+        for (int i = 0; i < options.size(); ++i) {
+            if (selected.contains(options[i])) {
+                const QByteArray value = options[i].toUtf8();
+                pdf_array_push_text_string(ctx, values, value.constData());
+                pdf_array_push_int(ctx, indices, i);
+            }
+        }
+    } else {
+        const QByteArray value = selected.first().toUtf8();
+        pdf_dict_put_text_string(ctx, object, PDF_NAME(V), value.constData());
+    }
+}
+
+static void updateListBoxAppearance(fz_context *ctx, pdf_document *doc, pdf_annot *widget)
+{
+    pdf_obj *object = pdf_annot_obj(ctx, widget);
+    pdf_obj *originalOptions = pdf_keep_obj(ctx, pdf_dict_get(ctx, object, PDF_NAME(Opt)));
+    pdf_obj *mk = pdf_dict_get(ctx, object, PDF_NAME(MK));
+    pdf_obj *background = pdf_keep_obj(ctx, pdf_dict_get(ctx, mk, PDF_NAME(BG)));
+    pdf_obj *resources = nullptr;
+    pdf_obj *appearance = nullptr;
+    fz_buffer *buffer = nullptr;
+    fz_var(originalOptions);
+    fz_var(background);
+    fz_var(resources);
+    fz_var(appearance);
+    fz_var(buffer);
+    fz_buffer *baseContent = nullptr;
+    fz_var(baseContent);
+    fz_try(ctx)
+    {
+        const fz_rect rect = pdf_annot_rect(ctx, widget);
+        QFont font(QStringLiteral("Helvetica"));
+        font.setPixelSize(12);
+        const QFontMetricsF metrics(font);
+        const int textWidth = qMax(0, int(std::abs(rect.x1 - rect.x0) - 8));
+        const int backgroundComponents = pdf_array_len(ctx, background);
+        if (background && backgroundComponents != 1 && backgroundComponents != 3
+            && backgroundComponents != 4)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid list box background color");
+        pdf_obj *temporaryOptions = pdf_dict_put_array(ctx, object, PDF_NAME(Opt),
+                                                       pdf_array_len(ctx, originalOptions));
+        for (int i = 0; i < pdf_array_len(ctx, originalOptions); ++i) {
+            pdf_obj *entry = pdf_array_get(ctx, originalOptions, i);
+            pdf_obj *label = pdf_is_array(ctx, entry) ? pdf_array_get(ctx, entry, 1) : entry;
+            QString display = QString::fromUtf8(pdf_to_text_string(ctx, label));
+            display.replace(QLatin1Char('\n'), QLatin1Char(' '));
+            display.replace(QLatin1Char('\r'), QLatin1Char(' '));
+            const QByteArray shortened = metrics.elidedText(display, Qt::ElideRight, textWidth).toUtf8();
+            pdf_array_push_text_string(ctx, temporaryOptions, shortened.constData());
+        }
+        pdf_dict_del(ctx, mk, PDF_NAME(BG));
+        pdf_annot_request_resynthesis(ctx, widget);
+        pdf_update_annot(ctx, widget);
+        pdf_dict_put(ctx, object, PDF_NAME(Opt), originalOptions);
+        if (background)
+            pdf_dict_put(ctx, mk, PDF_NAME(BG), background);
+
+        pdf_obj *base = pdf_dict_getp(ctx, object, "AP/N");
+        if (!base || !pdf_is_stream(ctx, base))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Could not generate list box appearance");
+        const fz_rect box = pdf_dict_get_rect(ctx, base, PDF_NAME(BBox));
+        const fz_matrix matrix = pdf_to_matrix(ctx, pdf_dict_get(ctx, base, PDF_NAME(Matrix)));
+        const float width = box.x1 - box.x0, height = box.y1 - box.y0;
+        if (width <= 0 || height <= 0
+            || std::abs(matrix.a * matrix.d - matrix.b * matrix.c) < 0.000001f)
+            fz_throw(ctx, FZ_ERROR_FORMAT, "Invalid list box appearance bounds");
+        // Inline the generated content instead of nesting it as a form XObject:
+        // Acrobat does not draw the nested text until the field is clicked.
+        resources = pdf_keep_obj(ctx, pdf_dict_get(ctx, base, PDF_NAME(Resources)));
+        if (!resources)
+            resources = pdf_new_dict(ctx, doc, 1);
+        baseContent = pdf_load_stream(ctx, base);
+        buffer = fz_new_buffer(ctx, 256);
+        if (background) {
+            fz_append_string(ctx, buffer, "q ");
+            for (int i = 0; i < backgroundComponents; ++i)
+                fz_append_printf(ctx, buffer, "%g ", pdf_array_get_real(ctx, background, i));
+            fz_append_printf(ctx, buffer, "%s %g %g %g %g re f Q\n",
+                             backgroundComponents == 1 ? "g" : backgroundComponents == 3 ? "rg" : "k",
+                             box.x0, box.y0, width, height);
+        }
+        fz_append_printf(ctx, buffer, "q 0.65 0.80 1 rg %g %g %g %g re W n\n",
+                         box.x0 + 1, box.y0 + 1, qMax(0.0f, width - 2), qMax(0.0f, height - 2));
+        pdf_obj *value = pdf_dict_get(ctx, object, PDF_NAME(V));
+        const int top = qMax(0, pdf_dict_get_int(ctx, object, PDF_NAME(TI)));
+        constexpr float rowHeight = 12.0f * 1.116f;
+        for (int i = top; i < pdf_array_len(ctx, originalOptions); ++i) {
+            pdf_obj *entry = pdf_array_get(ctx, originalOptions, i);
+            pdf_obj *exportValue = pdf_is_array(ctx, entry) ? pdf_array_get(ctx, entry, 0) : entry;
+            bool selected = pdf_objcmp(ctx, value, exportValue) == 0;
+            for (int j = 0; !selected && j < pdf_array_len(ctx, value); ++j)
+                selected = pdf_objcmp(ctx, pdf_array_get(ctx, value, j), exportValue) == 0;
+            const float y = box.y1 - 2 - (i - top + 1) * rowHeight;
+            if (y + rowHeight < box.y0)
+                break;
+            if (selected)
+                fz_append_printf(ctx, buffer, "%g %g %g %g re f\n",
+                                 box.x0 + 1, y, qMax(0.0f, width - 2), rowHeight);
+        }
+        fz_append_string(ctx, buffer, "Q\n");
+        fz_append_buffer(ctx, buffer, baseContent);
+        appearance = pdf_new_xobject(ctx, doc, box, matrix, resources, buffer);
+        pdf_dict_putp(ctx, object, "AP/N", appearance);
+    }
+    fz_always(ctx)
+    {
+        if (originalOptions)
+            pdf_dict_put(ctx, object, PDF_NAME(Opt), originalOptions);
+        if (background)
+            pdf_dict_put(ctx, mk, PDF_NAME(BG), background);
+        pdf_drop_obj(ctx, originalOptions);
+        pdf_drop_obj(ctx, background);
+        pdf_drop_obj(ctx, appearance);
+        pdf_drop_obj(ctx, resources);
+        fz_drop_buffer(ctx, baseContent);
+        fz_drop_buffer(ctx, buffer);
+    }
+    fz_catch(ctx)
+        fz_rethrow(ctx);
+}
+
+bool PdfEditor::setFormFieldOptions(int pageIndex, int widgetIndex, const QStringList &labels,
+                                    const QStringList &values, int defaultIndex, bool multiSelect)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0 || labels.size() != values.size()
+        || defaultIndex < -1 || defaultIndex >= labels.size()) {
+        m_error = "Invalid form field options.";
+        return false;
+    }
+    QSet<QString> uniqueValues;
+    for (int i = 0; i < labels.size(); ++i) {
+        if (labels[i].trimmed().isEmpty() || values[i].isEmpty()
+            || labels[i].contains(QChar::Null) || values[i].contains(QChar::Null)
+            || uniqueValues.contains(values[i])) {
+            m_error = "Options must have nonempty labels and unique, nonempty values.";
+            return false;
+        }
+        uniqueValues.insert(values[i]);
+    }
+    pdf_page *page = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            const int flags = pdf_field_flags(m_ctx, object);
+            const auto type = pdf_widget_type(m_ctx, widget);
+            const bool list = type == PDF_WIDGET_TYPE_LISTBOX
+                && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeListBox"));
+            if ((!list && type != PDF_WIDGET_TYPE_COMBOBOX)
+                || (flags & (PDF_CH_FIELD_IS_EDIT | PDF_CH_FIELD_IS_SORT))
+                || (!list && (flags & PDF_CH_FIELD_IS_MULTI_SELECT)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Only non-editable, unsorted dropdowns and PDF@home list boxes can be edited");
+            if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+            if (pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing linked choice fields is not supported");
+            pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/CO");
+            if (pdf_array_find(m_ctx, order, object) >= 0
+                || (list && (pdf_array_len(m_ctx, order) > 0
+                             || pdf_dict_get(m_ctx, object, PDF_NAME(AA))
+                             || pdf_dict_get(m_ctx, object, PDF_NAME(A)))))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Editing choice fields with actions or calculations is not supported");
+
+            const char *current = pdf_field_value(m_ctx, object);
+            const QString currentValue = current ? QString::fromUtf8(current) : QString();
+            FormField currentField;
+            if (list)
+                readListBox(m_ctx, object, &currentField);
+            const bool hadValue = list ? !currentField.selectedValues.isEmpty()
+                                       : !currentValue.isEmpty();
+            pdf_obj *options = pdf_dict_put_array(m_ctx, object, PDF_NAME(Opt), labels.size());
+            for (int i = 0; i < labels.size(); ++i) {
+                const QByteArray label = labels[i].toUtf8();
+                const QByteArray value = values[i].toUtf8();
+                if (label == value) {
+                    pdf_array_push_text_string(m_ctx, options, label.constData());
+                } else {
+                    pdf_obj *pair = pdf_array_push_array(m_ctx, options, 2);
+                    pdf_array_push_text_string(m_ctx, pair, value.constData());
+                    pdf_array_push_text_string(m_ctx, pair, label.constData());
+                }
+            }
+            if (defaultIndex >= 0) {
+                const QByteArray value = values[defaultIndex].toUtf8();
+                pdf_dict_put_text_string(m_ctx, object, PDF_NAME(DV), value.constData());
+            } else {
+                pdf_dict_del(m_ctx, object, PDF_NAME(DV));
+            }
+            if (list) {
+                QStringList retained;
+                for (const QString &value : values) {
+                    if (currentField.selectedValues.contains(value)) {
+                        retained.append(value);
+                        if (!multiSelect)
+                            break;
+                    }
+                }
+                if (!hadValue && defaultIndex >= 0)
+                    retained.append(values[defaultIndex]);
+                pdf_dict_put_int(m_ctx, object, PDF_NAME(Ff),
+                                 multiSelect ? flags | PDF_CH_FIELD_IS_MULTI_SELECT
+                                             : flags & ~PDF_CH_FIELD_IS_MULTI_SELECT);
+                setListBoxSelection(m_ctx, object, values, retained, multiSelect);
+                pdf_dict_del(m_ctx, object, PDF_NAME(TI));
+                updateListBoxAppearance(m_ctx, m_doc, widget);
+            } else if (hadValue && !uniqueValues.contains(currentValue)) {
+                pdf_dict_del(m_ctx, object, PDF_NAME(V));
+            } else if (!hadValue && defaultIndex >= 0) {
+                const QByteArray value = values[defaultIndex].toUtf8();
+                pdf_dict_put_text_string(m_ctx, object, PDF_NAME(V), value.constData());
+            }
+            if (!list) {
+                pdf_dict_del(m_ctx, object, PDF_NAME(I));
+                pdf_dict_puts(m_ctx, object, "PDFatHomeDropdown", PDF_TRUE);
+                updateComboAppearance(m_ctx, m_doc, widget);
+            }
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::setListBoxValues(int pageIndex, int widgetIndex, const QStringList &values,
+                                 bool *pageLocal)
+{
+    m_error.clear();
+    if (pageLocal)
+        *pageLocal = false;
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0) {
+        m_error = "Invalid list box.";
+        return false;
+    }
+    pdf_page *page = nullptr;
+    int found = 0;
+    int local = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_var(local);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            if (pdf_widget_type(m_ctx, widget) != PDF_WIDGET_TYPE_LISTBOX
+                || !pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeListBox")))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Only PDF@home list boxes support this selection");
+            if (pdf_widget_is_readonly(m_ctx, widget))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is read-only");
+            pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/CO");
+            if (pdf_array_len(m_ctx, order) > 0 || pdf_dict_get(m_ctx, object, PDF_NAME(AA))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(A))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "List boxes with actions, calculations, or linked fields are not supported");
+            const bool multi = (pdf_field_flags(m_ctx, object) & PDF_CH_FIELD_IS_MULTI_SELECT) != 0;
+            if (!multi && values.size() > 1)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This list box allows only one selection");
+            QStringList options;
+            for (int i = 0; i < pdf_choice_field_option_count(m_ctx, object); ++i)
+                options.append(QString::fromUtf8(pdf_choice_field_option(m_ctx, object, 1, i)));
+            QSet<QString> seen;
+            for (const QString &value : values) {
+                if (!options.contains(value) || seen.contains(value))
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "Invalid list box selection");
+                seen.insert(value);
+            }
+            setListBoxSelection(m_ctx, object, options, values, multi);
+            if (!values.isEmpty()) {
+                int last = -1;
+                for (const QString &value : values)
+                    last = qMax(last, options.indexOf(value));
+                const fz_rect rect = pdf_annot_rect(m_ctx, widget);
+                const int rows = qMax(1, int((std::abs(rect.y1 - rect.y0) - 4) / (12.0 * 1.116)));
+                const int top = qMax(0, pdf_dict_get_int(m_ctx, object, PDF_NAME(TI)));
+                if (last < top || last >= top + rows)
+                    pdf_dict_put_int(m_ctx, object, PDF_NAME(TI), qMax(0, last - rows + 1));
+            }
+            updateListBoxAppearance(m_ctx, m_doc, widget);
+            local = pdf_dict_get(m_ctx, object, PDF_NAME(T)) != nullptr;
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That list box could not be found.";
+        return false;
+    }
+    if (pageLocal)
+        *pageLocal = local != 0;
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::resetFormFields(int *resetCount, int *skippedCount)
+{
+    m_error.clear();
+    if (resetCount)
+        *resetCount = 0;
+    if (skippedCount)
+        *skippedCount = 0;
+    if (!m_doc || m_hasDigitalSignatures) {
+        m_error = "The document is not editable or contains a digital signature.";
+        return false;
+    }
+
+    pdf_page *page = nullptr;
+    int reset = 0;
+    int skipped = 0;
+    QSet<int> radioGroups;
+    QSet<int> updatedWidgets;
+    fz_var(page);
+    fz_var(reset);
+    fz_var(skipped);
+    fz_try(m_ctx)
+    {
+        if (!pdf_has_permission(m_ctx, m_doc, FZ_PERMISSION_FORM))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "This PDF does not permit filling form fields");
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA")
+            || pdf_array_len(m_ctx, pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc),
+                                                  "Root/AcroForm/CO")) > 0)
+            fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                     "Resetting XFA or calculated forms is not supported");
+        const int pageCount = pdf_count_pages(m_ctx, m_doc);
+        for (int pageIndex = 0; pageIndex < pageCount; ++pageIndex) {
+            page = pdf_load_page(m_ctx, m_doc, pageIndex);
+            updatedWidgets.clear();
+            int widgetIndex = 0;
+            for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+                 widget = pdf_next_widget(m_ctx, widget), ++widgetIndex) {
+                pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+                const auto type = pdf_widget_type(m_ctx, widget);
+                if (type == PDF_WIDGET_TYPE_BUTTON)
+                    continue;
+                if (type == PDF_WIDGET_TYPE_SIGNATURE
+                    && !pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object,
+                                                       "PDFatHomeVisualSignature")))
+                    continue;
+                pdf_obj *radio = type == PDF_WIDGET_TYPE_RADIOBUTTON
+                                     ? editableRadioParent(m_ctx, object) : nullptr;
+                if (radio) {
+                    const int number = pdf_to_num(m_ctx, radio);
+                    if (!number) {
+                        ++skipped;
+                        continue;
+                    }
+                    if (radioGroups.contains(number))
+                        continue;
+                    radioGroups.insert(number);
+                }
+                bool restricted = pdf_widget_is_readonly(m_ctx, widget)
+                    || (pdf_annot_flags(m_ctx, widget)
+                        & (PDF_ANNOT_IS_LOCKED | PDF_ANNOT_IS_READ_ONLY
+                           | PDF_ANNOT_IS_LOCKED_CONTENTS));
+                if (type == PDF_WIDGET_TYPE_SIGNATURE) {
+                    pdf_obj *stamp = pdf_dict_gets(m_ctx, object, "PDFatHomeVisualStamp");
+                    restricted = restricted || (pdf_dict_get_int(m_ctx, stamp, PDF_NAME(F))
+                        & (PDF_ANNOT_IS_LOCKED | PDF_ANNOT_IS_READ_ONLY
+                           | PDF_ANNOT_IS_LOCKED_CONTENTS));
+                }
+                if (radio) {
+                    pdf_obj *kids = pdf_dict_get(m_ctx, radio, PDF_NAME(Kids));
+                    restricted = restricted || pdf_dict_get(m_ctx, radio, PDF_NAME(A))
+                        || pdf_dict_get(m_ctx, radio, PDF_NAME(AA));
+                    for (int i = 0; i < pdf_array_len(m_ctx, kids); ++i) {
+                        pdf_obj *kid = pdf_array_get(m_ctx, kids, i);
+                        const int flags = pdf_dict_get_int(m_ctx, kid, PDF_NAME(F));
+                        if ((pdf_field_flags(m_ctx, kid) & PDF_FIELD_IS_READ_ONLY)
+                            || (flags & (PDF_ANNOT_IS_LOCKED | PDF_ANNOT_IS_READ_ONLY
+                                         | PDF_ANNOT_IS_LOCKED_CONTENTS))
+                            || pdf_dict_get(m_ctx, kid, PDF_NAME(A))
+                            || pdf_dict_get(m_ctx, kid, PDF_NAME(AA)))
+                            restricted = true;
+                    }
+                } else {
+                    restricted = restricted || pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                        || pdf_dict_get(m_ctx, object, PDF_NAME(Kids))
+                        || !pdf_dict_get(m_ctx, object, PDF_NAME(T))
+                        || pdf_dict_get(m_ctx, object, PDF_NAME(A))
+                        || pdf_dict_get(m_ctx, object, PDF_NAME(AA))
+                        || type == PDF_WIDGET_TYPE_RADIOBUTTON
+                        || (type == PDF_WIDGET_TYPE_LISTBOX
+                            && !pdf_to_bool(m_ctx, pdf_dict_gets(
+                                m_ctx, object, "PDFatHomeListBox")))
+                        || (type == PDF_WIDGET_TYPE_SIGNATURE
+                            && !fillableSignatureField(m_ctx, object));
+                }
+                if (restricted) {
+                    ++skipped;
+                    continue;
+                }
+                if (type == PDF_WIDGET_TYPE_SIGNATURE) {
+                    pdf_annot *stamp = signatureStamp(m_ctx, page, object);
+                    pdf_obj *originalFlags = pdf_dict_gets(m_ctx, object,
+                                                           "PDFatHomeOriginalFlags");
+                    if (!stamp || !originalFlags)
+                        fz_throw(m_ctx, FZ_ERROR_FORMAT, "The visual signature is incomplete");
+                    pdf_set_annot_flags(m_ctx, widget, pdf_to_int(m_ctx, originalFlags));
+                    pdf_delete_annot(m_ctx, page, stamp);
+                    pdf_dict_dels(m_ctx, object, "PDFatHomeVisualSignature");
+                    pdf_dict_dels(m_ctx, object, "PDFatHomeSignatureImage");
+                    pdf_dict_dels(m_ctx, object, "PDFatHomeVisualStamp");
+                    pdf_dict_dels(m_ctx, object, "PDFatHomeOriginalFlags");
+                    pdf_dict_del(m_ctx, object, PDF_NAME(AP));
+                } else if (type == PDF_WIDGET_TYPE_LISTBOX) {
+                    QStringList options;
+                    for (int i = 0; i < pdf_choice_field_option_count(m_ctx, object); ++i)
+                        options.append(QString::fromUtf8(
+                            pdf_choice_field_option(m_ctx, object, 1, i)));
+                    QStringList defaults;
+                    pdf_obj *dv = pdf_dict_get_inheritable(m_ctx, object, PDF_NAME(DV));
+                    if (pdf_is_string(m_ctx, dv))
+                        defaults.append(QString::fromUtf8(pdf_to_text_string(m_ctx, dv)));
+                    else if (dv && !pdf_is_null(m_ctx, dv))
+                        fz_throw(m_ctx, FZ_ERROR_FORMAT, "Unsupported list box default value");
+                    if (!defaults.isEmpty() && !options.contains(defaults.first()))
+                        fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid list box default value");
+                    setListBoxSelection(m_ctx, object, options, defaults,
+                                        (pdf_field_flags(m_ctx, object)
+                                         & PDF_CH_FIELD_IS_MULTI_SELECT) != 0);
+                } else if (type == PDF_WIDGET_TYPE_CHECKBOX || radio) {
+                    // Keep the existing button appearances; MuPDF's reset regenerates them.
+                    pdf_obj *field = radio ? radio : object;
+                    pdf_obj *dv = pdf_dict_get(m_ctx, field, PDF_NAME(DV));
+                    if (dv)
+                        pdf_dict_put(m_ctx, field, PDF_NAME(V), dv);
+                    else
+                        pdf_dict_del(m_ctx, field, PDF_NAME(V));
+                    pdf_obj *kids = radio ? pdf_dict_get(m_ctx, radio, PDF_NAME(Kids)) : nullptr;
+                    const int count = radio ? pdf_array_len(m_ctx, kids) : 1;
+                    for (int i = 0; i < count; ++i) {
+                        pdf_obj *button = radio ? pdf_array_get(m_ctx, kids, i) : object;
+                        if (radio) {
+                            pdf_obj *buttonDefault = pdf_dict_get(m_ctx, button, PDF_NAME(DV));
+                            if (buttonDefault)
+                                pdf_dict_put(m_ctx, button, PDF_NAME(V), buttonDefault);
+                            else
+                                pdf_dict_del(m_ctx, button, PDF_NAME(V));
+                        }
+                        pdf_obj *value = pdf_dict_get_inheritable(m_ctx, button, PDF_NAME(V));
+                        pdf_obj *appearances = pdf_dict_getp(m_ctx, button, "AP/N");
+                        if (!pdf_is_name(m_ctx, value)
+                            || !pdf_dict_get(m_ctx, appearances, value))
+                            value = PDF_NAME(Off);
+                        pdf_dict_put(m_ctx, button, PDF_NAME(AS), value);
+                    }
+                } else {
+                    pdf_field_reset(m_ctx, m_doc, object);
+                    if (type == PDF_WIDGET_TYPE_COMBOBOX)
+                        pdf_dict_del(m_ctx, object, PDF_NAME(I));
+                }
+                ++reset;
+                updatedWidgets.insert(widgetIndex);
+            }
+            if (reset > 0)
+                pdf_update_page(m_ctx, page);
+            widgetIndex = 0;
+            for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+                 widget = pdf_next_widget(m_ctx, widget), ++widgetIndex) {
+                if (!updatedWidgets.contains(widgetIndex))
+                    continue;
+                pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+                if (pdf_widget_type(m_ctx, widget) == PDF_WIDGET_TYPE_COMBOBOX
+                    && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeDropdown")))
+                    updateComboAppearance(m_ctx, m_doc, widget);
+                else if (pdf_widget_type(m_ctx, widget) == PDF_WIDGET_TYPE_LISTBOX
+                         && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeListBox")))
+                    updateListBoxAppearance(m_ctx, m_doc, widget);
+            }
+            pdf_drop_page(m_ctx, page);
+            page = nullptr;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (resetCount)
+        *resetCount = reset;
+    if (skippedCount)
+        *skippedCount = skipped;
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::setFormFieldStyle(int pageIndex, int widgetIndex, const QString &fontFamily,
+                                  const QColor &color, CheckMark mark, bool preserveFont,
+                                  bool preserveColor, bool preserveMark)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0 || !color.isValid()
+        || !AnnotationFonts::families().contains(fontFamily)
+        || (mark != CheckMark::Check && mark != CheckMark::Cross && mark != CheckMark::Shade)) {
+        m_error = "Invalid form field style.";
+        return false;
+    }
+    pdf_page *page = nullptr;
+    fz_font *font = nullptr;
+    fz_buffer *buffer = nullptr;
+    pdf_obj *resources = nullptr;
+    pdf_obj *newAppearance = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(font);
+    fz_var(buffer);
+    fz_var(resources);
+    fz_var(newAppearance);
+    fz_var(found);
+    const QByteArray fontName = AnnotationFonts::pdfName(fontFamily).toLatin1();
+    const QByteArray baseFont = (fontFamily == QLatin1String("Times")
+                                    ? QStringLiteral("Times-Roman") : fontFamily).toLatin1();
+    const float rgb[] = { float(color.redF()), float(color.greenF()), float(color.blueF()) };
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            const auto type = pdf_widget_type(m_ctx, widget);
+            if (type != PDF_WIDGET_TYPE_TEXT && type != PDF_WIDGET_TYPE_CHECKBOX)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Only text fields and checkboxes can be styled");
+            if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            if (pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Styling linked fields is not supported");
+            if (type == PDF_WIDGET_TYPE_TEXT) {
+                if (!preserveFont) {
+                    pdf_obj *form = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm");
+                    pdf_obj *dr = pdf_dict_get(m_ctx, form, PDF_NAME(DR));
+                    if (!dr) dr = pdf_dict_put_dict(m_ctx, form, PDF_NAME(DR), 1);
+                    if (!pdf_is_dict(m_ctx, dr))
+                        fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm resources");
+                    pdf_obj *fonts = pdf_dict_get(m_ctx, dr, PDF_NAME(Font));
+                    if (!fonts) fonts = pdf_dict_put_dict(m_ctx, dr, PDF_NAME(Font), 1);
+                    if (!pdf_is_dict(m_ctx, fonts))
+                        fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm fonts");
+                    pdf_obj *existingFont = pdf_dict_gets(m_ctx, fonts, fontName.constData());
+                    if (existingFont) {
+                        const char *existingBase = pdf_to_name(
+                            m_ctx, pdf_dict_get(m_ctx, existingFont, PDF_NAME(BaseFont)));
+                        if (!existingBase || std::strcmp(existingBase, baseFont.constData()) != 0)
+                            fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                                     "This form uses the selected font name for a different font");
+                    } else {
+                        font = fz_new_base14_font(m_ctx, baseFont.constData());
+                        pdf_dict_puts_drop(m_ctx, fonts, fontName.constData(),
+                                           pdf_add_simple_font(m_ctx, m_doc, font,
+                                                               PDF_SIMPLE_ENCODING_LATIN));
+                    }
+                }
+                pdf_obj *appearance = pdf_dict_get_inheritable(m_ctx, object, PDF_NAME(DA));
+                if (!appearance)
+                    appearance = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/DA");
+                char oldFont[128] = {};
+                float size = 12;
+                int oldColorCount = 0;
+                float oldColor[4] = {};
+                if (appearance)
+                    pdf_parse_default_appearance_unmapped(m_ctx, pdf_to_str_buf(m_ctx, appearance),
+                                                         oldFont, sizeof(oldFont), &size,
+                                                         &oldColorCount, oldColor);
+                if (preserveFont && !oldFont[0])
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "Cannot preserve this field's font");
+                pdf_set_annot_default_appearance(m_ctx, widget,
+                                                 preserveFont ? oldFont : fontName.constData(),
+                                                 size, preserveColor ? oldColorCount : 3,
+                                                 preserveColor ? oldColor : rgb);
+                pdf_update_annot(m_ctx, widget);
+            } else {
+                if (preserveMark) {
+                    const char *caption = pdf_to_text_string(
+                        m_ctx, pdf_dict_getp(m_ctx, object, "MK/CA"));
+                    if (!caption || (std::strcmp(caption, "4") != 0
+                                     && std::strcmp(caption, "8") != 0
+                                     && std::strcmp(caption, "n") != 0))
+                        fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                                 "Cannot preserve this checkbox's mark; choose a mark to apply");
+                }
+                pdf_obj *off = pdf_dict_getp(m_ctx, object, "AP/N/Off");
+                pdf_obj *on = pdf_button_field_on_state(m_ctx, object);
+                if (!off || !on || !pdf_is_stream(m_ctx, off))
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "Checkbox appearances cannot be styled");
+                const fz_rect box = pdf_dict_get_rect(m_ctx, off, PDF_NAME(BBox));
+                const fz_matrix matrix = pdf_to_matrix(m_ctx, pdf_dict_get(m_ctx, off, PDF_NAME(Matrix)));
+                const float w = box.x1 - box.x0, h = box.y1 - box.y0;
+                if (w <= 0 || h <= 0 || std::abs(matrix.a * matrix.d - matrix.b * matrix.c) < 0.000001f)
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "Invalid checkbox appearance bounds");
+                const fz_matrix inverse = fz_invert_matrix(matrix);
+                resources = pdf_new_dict(m_ctx, m_doc, 1);
+                pdf_obj *xobjects = pdf_dict_put_dict(m_ctx, resources, PDF_NAME(XObject), 1);
+                pdf_dict_puts(m_ctx, xobjects, "Background", off);
+                buffer = fz_new_buffer(m_ctx, 256);
+                fz_append_printf(m_ctx, buffer, "q %g %g %g %g %g %g cm /Background Do Q\n"
+                                 "q %g %g %g RG %g %g %g rg\n",
+                                 inverse.a, inverse.b, inverse.c, inverse.d, inverse.e, inverse.f,
+                                 rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]);
+                fz_append_printf(m_ctx, buffer, "%g w 1 J 1 j\n", qMin(w, h) * 0.1f);
+                if (mark == CheckMark::Check)
+                    fz_append_printf(m_ctx, buffer, "%g %g m %g %g l %g %g l S\n",
+                                     box.x0+w*.2f, box.y0+h*.5f, box.x0+w*.43f, box.y0+h*.23f,
+                                     box.x0+w*.84f, box.y0+h*.8f);
+                else if (mark == CheckMark::Cross)
+                    fz_append_printf(m_ctx, buffer, "%g %g m %g %g l %g %g m %g %g l S\n",
+                                     box.x0+w*.23f, box.y0+h*.23f, box.x0+w*.77f, box.y0+h*.77f,
+                                     box.x0+w*.23f, box.y0+h*.77f, box.x0+w*.77f, box.y0+h*.23f);
+                else
+                    fz_append_printf(m_ctx, buffer, "%g %g %g %g re f\n",
+                                     box.x0+w*.2f, box.y0+h*.2f, w*.6f, h*.6f);
+                fz_append_string(m_ctx, buffer, "Q\n");
+                newAppearance = pdf_new_xobject(m_ctx, m_doc, box, matrix, resources, buffer);
+                pdf_dict_put(m_ctx, pdf_dict_getp(m_ctx, object, "AP/N"), on, newAppearance);
+                pdf_obj *mk = pdf_dict_get(m_ctx, object, PDF_NAME(MK));
+                if (!mk) mk = pdf_dict_put_dict(m_ctx, object, PDF_NAME(MK), 1);
+                pdf_dict_put_text_string(m_ctx, mk, PDF_NAME(CA),
+                                         mark == CheckMark::Cross ? "8" : mark == CheckMark::Shade ? "n" : "4");
+                char da[100];
+                pdf_print_default_appearance(m_ctx, da, sizeof(da), "ZaDb", 0, 3, rgb);
+                pdf_dict_put_string(m_ctx, object, PDF_NAME(DA), da, std::strlen(da));
+            }
+            break;
+        }
+    }
+    fz_always(m_ctx)
+    {
+        pdf_drop_obj(m_ctx, newAppearance);
+        pdf_drop_obj(m_ctx, resources);
+        fz_drop_buffer(m_ctx, buffer);
+        fz_drop_font(m_ctx, font);
+        pdf_drop_page(m_ctx, page);
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::nextFormFieldName(FormFieldType type, QString *name)
+{
+    m_error.clear();
+    if (!m_doc || !name) {
+        m_error = "No document or field name result was provided.";
+        return false;
+    }
+    if (type != FormFieldType::Text && type != FormFieldType::CheckBox
+        && type != FormFieldType::ComboBox && type != FormFieldType::ListBox
+        && type != FormFieldType::Signature) {
+        m_error = "Unsupported form field type.";
+        return false;
+    }
+    char buffer[128] = {};
+    fz_try(m_ctx)
+    {
+        pdf_create_field_name(m_ctx, m_doc,
+                              type == FormFieldType::Text ? "Text"
+                              : type == FormFieldType::CheckBox ? "CheckBox"
+                              : type == FormFieldType::ComboBox ? "Dropdown"
+                              : type == FormFieldType::ListBox ? "ListBox" : "Signature",
+                              buffer, sizeof(buffer));
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    *name = QString::fromUtf8(buffer);
+    return true;
+}
+
+bool PdfEditor::addFormField(int pageIndex, const QRectF &bounds, FormFieldType type,
+                             const QString &name, bool *documentMayHaveChanged)
+{
+    m_error.clear();
+    if (documentMayHaveChanged)
+        *documentMayHaveChanged = false;
+    if (!m_doc) {
+        m_error = "No document is open.";
+        return false;
+    }
+    if (pageIndex < 0 || !bounds.isValid() || bounds.width() < 6.0
+        || bounds.height() < 6.0) {
+        m_error = "Choose a larger area on the page.";
+        return false;
+    }
+    if (type != FormFieldType::Text && type != FormFieldType::CheckBox
+        && type != FormFieldType::ComboBox && type != FormFieldType::ListBox
+        && type != FormFieldType::Signature) {
+        m_error = "Unsupported form field type.";
+        return false;
+    }
+    if (name.isEmpty() || name.contains(QLatin1Char('.'))
+        || name.contains(QChar::Null)) {
+        m_error = "Enter a unique field name without periods.";
+        return false;
+    }
+
+    const QByteArray nameUtf8 = name.toUtf8();
+    const fz_rect rect = fz_make_rect(float(bounds.left()), float(bounds.top()),
+                                      float(bounds.right()), float(bounds.bottom()));
+    pdf_page *page = nullptr;
+    pdf_annot *widget = nullptr;
+    fz_font *font = nullptr;
+    fz_var(page);
+    fz_var(widget);
+    fz_var(font);
+
+    fz_try(m_ctx)
+    {
+        pdf_obj *root = pdf_dict_get(m_ctx, pdf_trailer(m_ctx, m_doc), PDF_NAME(Root));
+        pdf_obj *form = pdf_dict_get(m_ctx, root, PDF_NAME(AcroForm));
+        if (form && !pdf_is_dict(m_ctx, form))
+            fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm dictionary");
+        if (form && pdf_dict_get(m_ctx, form, PDF_NAME(XFA)))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                     "Adding fields to XFA forms is not supported");
+        pdf_obj *fields = form ? pdf_dict_get(m_ctx, form, PDF_NAME(Fields)) : nullptr;
+        if (fields && !pdf_is_array(m_ctx, fields))
+            fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm fields array");
+        if (fields && pdf_lookup_field(m_ctx, fields, nameUtf8.constData()))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "A field with that name already exists");
+
+        if (documentMayHaveChanged)
+            *documentMayHaveChanged = true;
+        if (!form)
+            form = pdf_dict_put_dict(m_ctx, root, PDF_NAME(AcroForm), 2);
+        if (!fields)
+            fields = pdf_dict_put_array(m_ctx, form, PDF_NAME(Fields), 1);
+        if (type == FormFieldType::Text || type == FormFieldType::ComboBox
+            || type == FormFieldType::ListBox) {
+            pdf_obj *resources = pdf_dict_get(m_ctx, form, PDF_NAME(DR));
+            if (!resources)
+                resources = pdf_dict_put_dict(m_ctx, form, PDF_NAME(DR), 1);
+            if (!pdf_is_dict(m_ctx, resources))
+                fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm resources");
+            pdf_obj *fonts = pdf_dict_get(m_ctx, resources, PDF_NAME(Font));
+            if (!fonts)
+                fonts = pdf_dict_put_dict(m_ctx, resources, PDF_NAME(Font), 1);
+            if (!pdf_is_dict(m_ctx, fonts))
+                fz_throw(m_ctx, FZ_ERROR_FORMAT, "Invalid AcroForm fonts");
+            if (!pdf_dict_gets(m_ctx, fonts, "Helv")) {
+                font = fz_new_base14_font(m_ctx, "Helvetica");
+                pdf_dict_puts_drop(m_ctx, fonts, "Helv",
+                                   pdf_add_simple_font(m_ctx, m_doc, font,
+                                                       PDF_SIMPLE_ENCODING_LATIN));
+            }
+        }
+
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        widget = pdf_create_annot_raw(m_ctx, page, PDF_ANNOT_WIDGET);
+        pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+        pdf_dict_put(m_ctx, object, PDF_NAME(FT),
+                     type == FormFieldType::Text ? PDF_NAME(Tx)
+                     : type == FormFieldType::CheckBox ? PDF_NAME(Btn)
+                     : type == FormFieldType::Signature ? PDF_NAME(Sig) : PDF_NAME(Ch));
+        if (type == FormFieldType::Signature)
+            pdf_dict_puts(m_ctx, object, "PDFatHomeSignatureField", PDF_TRUE);
+        if (type == FormFieldType::ComboBox || type == FormFieldType::ListBox) {
+            if (type == FormFieldType::ComboBox)
+                pdf_dict_put_int(m_ctx, object, PDF_NAME(Ff), PDF_CH_FIELD_IS_COMBO);
+            pdf_dict_put_array(m_ctx, object, PDF_NAME(Opt), 0);
+            pdf_dict_puts(m_ctx, object,
+                          type == FormFieldType::ComboBox ? "PDFatHomeDropdown" : "PDFatHomeListBox",
+                          PDF_TRUE);
+        }
+        pdf_dict_put_text_string(m_ctx, object, PDF_NAME(T), nameUtf8.constData());
+        pdf_dict_put_int(m_ctx, object, PDF_NAME(F), PDF_ANNOT_IS_PRINT);
+        pdf_set_annot_rect(m_ctx, widget, rect);
+        pdf_set_annot_border_width(m_ctx, widget, 1.0f);
+        pdf_obj *mk = pdf_dict_put_dict(m_ctx, object, PDF_NAME(MK), 2);
+        const int pageRotation = pdf_dict_get_inheritable_int(
+            m_ctx, pdf_lookup_page_obj(m_ctx, m_doc, pageIndex), PDF_NAME(Rotate));
+        const int normalizedRotation = ((pageRotation % 360) + 360) % 360;
+        const int widgetRotation = (90 * ((normalizedRotation + 45) / 90)) % 360;
+        if (widgetRotation)
+            pdf_dict_put_int(m_ctx, mk, PDF_NAME(R), widgetRotation);
+        pdf_obj *border = pdf_dict_put_array(m_ctx, mk, PDF_NAME(BC), 1);
+        pdf_array_push_real(m_ctx, border, 0);
+        if (type == FormFieldType::ListBox)
+            pdf_array_push_real(m_ctx, pdf_dict_put_array(m_ctx, mk, PDF_NAME(BG), 1), 1);
+        if (type == FormFieldType::Text || type == FormFieldType::ComboBox
+            || type == FormFieldType::ListBox) {
+            const float black[] = { 0 };
+            pdf_set_annot_default_appearance(m_ctx, widget, "Helv",
+                                             type == FormFieldType::ListBox ? 12 : 0, 1, black);
+        } else if (type == FormFieldType::CheckBox) {
+            pdf_dict_put(m_ctx, object, PDF_NAME(V), PDF_NAME(Off));
+            pdf_dict_put(m_ctx, object, PDF_NAME(AS), PDF_NAME(Off));
+        }
+        pdf_array_push(m_ctx, fields, object);
+        pdf_update_annot(m_ctx, widget);
+        if (type == FormFieldType::ComboBox)
+            updateComboAppearance(m_ctx, m_doc, widget);
+        else if (type == FormFieldType::ListBox)
+            updateListBoxAppearance(m_ctx, m_doc, widget);
+    }
+    fz_always(m_ctx)
+    {
+        fz_drop_font(m_ctx, font);
+        pdf_drop_annot(m_ctx, widget);
+        pdf_drop_page(m_ctx, page);
+    }
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    clearSelectionTextCache();
+    return true;
+}
+
+bool PdfEditor::setFormFieldBounds(int pageIndex, int widgetIndex, const QRectF &bounds)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0 || !bounds.isValid()
+        || bounds.width() < 6.0 || bounds.height() < 6.0) {
+        m_error = "Invalid form field or area.";
+        return false;
+    }
+    pdf_page *page = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            const auto type = pdf_widget_type(m_ctx, widget);
+            if (type != PDF_WIDGET_TYPE_TEXT && type != PDF_WIDGET_TYPE_CHECKBOX
+                && type != PDF_WIDGET_TYPE_COMBOBOX
+                && !(type == PDF_WIDGET_TYPE_LISTBOX
+                     && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, pdf_annot_obj(m_ctx, widget),
+                                                        "PDFatHomeListBox")))
+                && !(type == PDF_WIDGET_TYPE_SIGNATURE
+                     && editableSignatureField(m_ctx, pdf_annot_obj(m_ctx, widget)))
+                && !(type == PDF_WIDGET_TYPE_RADIOBUTTON
+                     && editableRadioParent(m_ctx, pdf_annot_obj(m_ctx, widget))))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field type cannot be resized");
+            if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+            if (type == PDF_WIDGET_TYPE_SIGNATURE && pdf_widget_is_readonly(m_ctx, widget))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is read-only");
+            const fz_rect rect = fz_make_rect(float(bounds.left()), float(bounds.top()),
+                                               float(bounds.right()), float(bounds.bottom()));
+            pdf_set_annot_rect(m_ctx, widget, rect);
+            if (type == PDF_WIDGET_TYPE_LISTBOX)
+                updateListBoxAppearance(m_ctx, m_doc, widget);
+            else if (type == PDF_WIDGET_TYPE_RADIOBUTTON) {
+                pdf_annot_request_resynthesis(m_ctx, widget);
+                pdf_update_annot(m_ctx, widget);
+            } else if (type == PDF_WIDGET_TYPE_SIGNATURE) {
+                updateSignatureAppearance(m_ctx, m_doc, widget);
+                positionSignatureStamp(m_ctx, m_doc, page, widget);
+            }
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    return true;
+}
+
+bool PdfEditor::renameFormField(int pageIndex, int widgetIndex, const QString &name)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0) {
+        m_error = "Invalid form field.";
+        return false;
+    }
+    if (name.trimmed().isEmpty() || name.contains(QLatin1Char('.'))
+        || name.contains(QChar::Null)) {
+        m_error = "Enter a unique field name without periods.";
+        return false;
+    }
+    const QByteArray nameUtf8 = name.toUtf8();
+    pdf_page *page = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            const auto type = pdf_widget_type(m_ctx, widget);
+            if (type != PDF_WIDGET_TYPE_TEXT && type != PDF_WIDGET_TYPE_CHECKBOX
+                && type != PDF_WIDGET_TYPE_COMBOBOX
+                && !(type == PDF_WIDGET_TYPE_LISTBOX
+                     && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, pdf_annot_obj(m_ctx, widget),
+                                                        "PDFatHomeListBox")))
+                && !(type == PDF_WIDGET_TYPE_SIGNATURE
+                     && editableSignatureField(m_ctx, pdf_annot_obj(m_ctx, widget))))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field type cannot be renamed");
+            if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+            if (type == PDF_WIDGET_TYPE_SIGNATURE && pdf_widget_is_readonly(m_ctx, widget))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is read-only");
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            if (pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Renaming linked fields is not supported");
+            pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/CO");
+            if (pdf_array_find(m_ctx, order, object) >= 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Renaming calculated fields is not supported");
+            pdf_obj *fields = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc),
+                                           "Root/AcroForm/Fields");
+            pdf_obj *existing = pdf_lookup_field(m_ctx, fields, nameUtf8.constData());
+            if (existing && pdf_objcmp(m_ctx, existing, object) != 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "A field with that name already exists");
+            pdf_dict_put_text_string(m_ctx, object, PDF_NAME(T), nameUtf8.constData());
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    return true;
+}
+
+bool PdfEditor::deleteFormField(int pageIndex, int widgetIndex)
+{
+    m_error.clear();
+    if (!m_doc || pageIndex < 0 || widgetIndex < 0) {
+        m_error = "Invalid form field.";
+        return false;
+    }
+    pdf_page *page = nullptr;
+    int found = 0;
+    fz_var(page);
+    fz_var(found);
+    fz_try(m_ctx)
+    {
+        if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing fields in XFA forms is not supported");
+        page = pdf_load_page(m_ctx, m_doc, pageIndex);
+        int index = 0;
+        for (pdf_annot *widget = pdf_first_widget(m_ctx, page); widget;
+             widget = pdf_next_widget(m_ctx, widget), ++index) {
+            if (index != widgetIndex)
+                continue;
+            found = 1;
+            const auto type = pdf_widget_type(m_ctx, widget);
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            if (type == PDF_WIDGET_TYPE_RADIOBUTTON) {
+                pdf_obj *parent = editableRadioParent(m_ctx, object);
+                if (!parent)
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                             "Only radio groups created by PDF@home can be edited");
+                if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+                pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/CO");
+                if (pdf_array_find(m_ctx, order, parent) >= 0)
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "Editing calculated radio groups is not supported");
+                pdf_obj *kids = pdf_dict_get(m_ctx, parent, PDF_NAME(Kids));
+                for (int i = 0; i < pdf_array_len(m_ctx, kids); ++i) {
+                    if (pdf_dict_get_int(m_ctx, pdf_array_get(m_ctx, kids, i), PDF_NAME(F))
+                        & PDF_ANNOT_IS_LOCKED)
+                        fz_throw(m_ctx, FZ_ERROR_GENERIC, "A button in this group is locked");
+                }
+                pdf_obj *state = pdf_button_field_on_state(m_ctx, object);
+                if (pdf_name_eq(m_ctx, state, pdf_dict_get(m_ctx, parent, PDF_NAME(V))))
+                    pdf_dict_put(m_ctx, parent, PDF_NAME(V), PDF_NAME(Off));
+                if (pdf_name_eq(m_ctx, state, pdf_dict_get(m_ctx, parent, PDF_NAME(DV))))
+                    pdf_dict_del(m_ctx, parent, PDF_NAME(DV));
+                pdf_obj *fields = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/Fields");
+                const int parentIndex = pdf_array_find(m_ctx, fields, parent);
+                const bool last = pdf_array_len(m_ctx, kids) == 1;
+                pdf_delete_annot(m_ctx, page, widget);
+                if (last && parentIndex >= 0)
+                    pdf_array_delete(m_ctx, fields, parentIndex);
+                break;
+            }
+            if (type != PDF_WIDGET_TYPE_TEXT && type != PDF_WIDGET_TYPE_CHECKBOX
+                && type != PDF_WIDGET_TYPE_COMBOBOX
+                && !(type == PDF_WIDGET_TYPE_LISTBOX
+                     && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeListBox")))
+                && !(type == PDF_WIDGET_TYPE_SIGNATURE && editableSignatureField(m_ctx, object)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field type cannot be deleted");
+            if (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is locked");
+            if (pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids)))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Deleting fields linked to other widgets is not supported");
+            pdf_obj *order = pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc),
+                                           "Root/AcroForm/CO");
+            if (pdf_array_find(m_ctx, order, object) >= 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Deleting calculated fields is not supported");
+            if (type == PDF_WIDGET_TYPE_SIGNATURE) {
+                if (pdf_widget_is_readonly(m_ctx, widget))
+                    fz_throw(m_ctx, FZ_ERROR_GENERIC, "This field is read-only");
+                pdf_annot *stamp = signatureStamp(m_ctx, page, object);
+                if (stamp)
+                    pdf_delete_annot(m_ctx, page, stamp);
+            }
+            pdf_delete_annot(m_ctx, page, widget);
+            break;
+        }
+    }
+    fz_always(m_ctx)
+        pdf_drop_page(m_ctx, page);
+    fz_catch(m_ctx)
+    {
+        m_error = QString::fromUtf8(fz_caught_message(m_ctx));
+        return false;
+    }
+    if (!found) {
+        m_error = "That form field could not be found.";
+        return false;
+    }
+    return true;
 }
 
 bool PdfEditor::formFieldAt(int pageIndex, const QPointF &point, FormField *field)
@@ -2696,6 +4457,7 @@ bool PdfEditor::formFieldAt(int pageIndex, const QPointF &point, FormField *fiel
             case PDF_WIDGET_TYPE_RADIOBUTTON: fieldType = FormFieldType::RadioButton; break;
             case PDF_WIDGET_TYPE_COMBOBOX:   fieldType = FormFieldType::ComboBox; break;
             case PDF_WIDGET_TYPE_LISTBOX:    fieldType = FormFieldType::ListBox; break;
+            case PDF_WIDGET_TYPE_SIGNATURE:  fieldType = FormFieldType::Signature; break;
             default: break;
             }
             if (fieldType == FormFieldType::None)
@@ -2710,14 +4472,28 @@ bool PdfEditor::formFieldAt(int pageIndex, const QPointF &point, FormField *fiel
 
             matchedWidget = widget;
             fieldObject = pdf_annot_obj(m_ctx, widget);
+            readFormFieldStyle(m_ctx, m_doc, fieldObject, field);
+            const fz_rect editBounds = pdf_annot_rect(m_ctx, widget);
+            field->editBounds = QRectF(QPointF(editBounds.x0, editBounds.y0),
+                                       QPointF(editBounds.x1, editBounds.y1)).normalized();
+            if (fieldType == FormFieldType::Text)
+                field->fontSize = formFieldFontSize(m_ctx, m_doc, fieldObject);
             fieldName = pdf_load_field_name(m_ctx, fieldObject);
             fieldLabel = pdf_field_label(m_ctx, fieldObject);
             fieldValue = pdf_field_value(m_ctx, fieldObject);
             widgetFlags = pdf_field_flags(m_ctx, fieldObject);
             readOnly = pdf_widget_is_readonly(m_ctx, widget);
+            if (fieldType == FormFieldType::Signature) {
+                field->editableSignature = editableSignatureField(m_ctx, fieldObject);
+                field->fillableSignature = fillableSignatureField(m_ctx, fieldObject);
+                field->visualSignature = pdf_to_bool(
+                    m_ctx, pdf_dict_gets(m_ctx, fieldObject, "PDFatHomeVisualSignature"));
+            }
 
             if (fieldType == FormFieldType::ComboBox
                 || fieldType == FormFieldType::ListBox) {
+                if (fieldType == FormFieldType::ListBox)
+                    readListBox(m_ctx, fieldObject, field);
                 optionCount = pdf_choice_widget_options(m_ctx, widget, 0, nullptr);
                 if (optionCount > 0) {
                     labels = fz_malloc_array(m_ctx, optionCount, const char *);
@@ -2792,10 +4568,12 @@ bool PdfEditor::setFormFieldValue(int pageIndex, int widgetIndex, const QString 
     const QByteArray valueUtf8 = value.toUtf8();
     clearSelectionTextCache();
     pdf_page *page = nullptr;
+    pdf_annot *changedWidget = nullptr;
     int found = 0;
     int accepted = 0;
     int localToPage = 0;
     fz_var(page);
+    fz_var(changedWidget);
     fz_var(found);
     fz_var(accepted);
     fz_var(localToPage);
@@ -2810,6 +4588,7 @@ bool PdfEditor::setFormFieldValue(int pageIndex, int widgetIndex, const QString 
                 continue;
 
             found = 1;
+            changedWidget = widget;
             if (pdf_widget_is_readonly(m_ctx, widget))
                 break;
 
@@ -2839,8 +4618,18 @@ bool PdfEditor::setFormFieldValue(int pageIndex, int widgetIndex, const QString 
             break;
         }
 
-        if (accepted)
+        if (accepted) {
             pdf_update_page(m_ctx, page);
+            if (pdf_widget_type(m_ctx, changedWidget) == PDF_WIDGET_TYPE_RADIOBUTTON
+                && editableRadioParent(m_ctx, pdf_annot_obj(m_ctx, changedWidget))) {
+                pdf_annot_request_resynthesis(m_ctx, changedWidget);
+                pdf_update_annot(m_ctx, changedWidget);
+            }
+            if (pdf_widget_type(m_ctx, changedWidget) == PDF_WIDGET_TYPE_COMBOBOX
+                && pdf_to_bool(m_ctx, pdf_dict_gets(m_ctx, pdf_annot_obj(m_ctx, changedWidget),
+                                                    "PDFatHomeDropdown")))
+                updateComboAppearance(m_ctx, m_doc, changedWidget);
+        }
     }
     fz_catch(m_ctx)
     {

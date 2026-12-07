@@ -561,7 +561,8 @@ void MainWindow::showAbout()
         "redistribute it under its conditions.</p>"
         "<p>Source code: <a href=\"https://github.com/genecc04/PDFatHome\">"
         "github.com/genecc04/PDFatHome</a></p>"
-        "<p>Uses MuPDF (Artifex Software, Inc.) and Qt. See THIRD_PARTY_NOTICES.md.</p>");
+        "<p>Uses MuPDF (Artifex Software, Inc.), Qt, Tesseract OCR and OpenSSL. "
+        "See THIRD_PARTY_NOTICES.md.</p>");
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
@@ -805,7 +806,8 @@ void MainWindow::applyRedactions()
     loadDocument(QFileInfo(dest).absoluteFilePath(), outputPassword, page);
 }
 
-void MainWindow::signDocument(int page, const QRectF &bounds)
+void MainWindow::signDocument(int page, const QRectF &bounds, int widgetIndex,
+                              const QString &fieldName, bool replaceVisual)
 {
     m_view->commitPendingEdits();
     if (!m_editor || m_documentLoadPending || m_documentOperationPending
@@ -830,7 +832,10 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
         "A digital signature protects the signed PDF from undetected changes. Recipients "
         "must trust the signing certificate for the signature to appear trusted; a "
         "self-signed certificate may be reported as untrusted. Editing the signed copy "
-        "afterward can invalidate the signature. The original file will remain unchanged.",
+        "afterward can invalidate the signature. The original file will remain unchanged."
+        + QString(replaceVisual
+                      ? "\n\nThe existing visual mark will be replaced by the certificate appearance."
+                      : ""),
         QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
     if (answer != QMessageBox::Yes)
         return;
@@ -971,7 +976,8 @@ void MainWindow::signDocument(int page, const QRectF &bounds)
     PdfEditor signer;
     const bool signedSuccessfully =
         signer.open(m_history.current(), m_password)
-        && signer.signAs(tempPath, page, bounds, pfxPath, pfxPassword);
+        && signer.signAs(tempPath, page, bounds, pfxPath, pfxPassword,
+                         widgetIndex, fieldName);
     pfxPassword.fill(QChar(0));
     if (!signedSuccessfully) {
         const QString error = signer.lastError();

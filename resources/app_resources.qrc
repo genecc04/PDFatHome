@@ -19,6 +19,7 @@
         <file alias="rotateright.png">icons/rotateright.png</file>
         <file alias="deletepage.png">icons/deletepage.png</file>
         <file alias="addtext.png">icons/addtext.png</file>
+        <file alias="fillableforms.png">icons/fillableforms.png</file>
         <file alias="deletetext.png">icons/deletetext.png</file>
         <file alias="addimage.png">icons/addimage.png</file>
         <file alias="crop.png">icons/crop.png</file>

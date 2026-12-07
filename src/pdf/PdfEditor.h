@@ -24,7 +24,8 @@ struct pdf_document;
 class PdfEditor
 {
 public:
-    enum class FormFieldType { None, Text, CheckBox, RadioButton, ComboBox, ListBox };
+    enum class FormFieldType { None, Text, CheckBox, RadioButton, ComboBox, ListBox, Signature };
+    enum class CheckMark { Check, Cross, Shade };
 
     struct Link {
         QRectF bounds;
@@ -57,16 +58,33 @@ public:
     struct FormField {
         FormFieldType type = FormFieldType::None;
         QRectF bounds;
+        QRectF editBounds;
+        double fontSize = 12.0;
+        QString fontFamily = QStringLiteral("Helvetica");
+        QColor color = Qt::black;
+        CheckMark checkMark = CheckMark::Check;
         QString name;
         QString label;
         QString value;
         QStringList options;
         QStringList optionValues;
+        QStringList selectedValues;
+        QString defaultValue;
+        bool hasDefaultValue = false;
         bool checked = false;
         bool readOnly = false;
         bool multiline = false;
         bool password = false;
         bool editableChoice = false;
+        bool editableListBox = false;
+        bool multiSelect = false;
+        bool visualSignature = false;
+        bool editableSignature = false;
+        bool fillableSignature = false;
+        int listTopIndex = 0;
+        bool editableRadioGroup = false;
+        QString radioOption;
+        QString radioValue;
         int widgetIndex = -1;
     };
 
@@ -308,7 +326,8 @@ public:
                                             const QString &password,
                                             QString *error);
     bool signAs(const QString &path, int pageIndex, const QRectF &bounds,
-                const QString &pfxPath, const QString &pfxPassword);
+                const QString &pfxPath, const QString &pfxPassword,
+                int widgetIndex = -1, const QString &fieldName = QString());
     bool optimizeAs(const QString &path, Encryption encryption = Encryption::Keep,
                     const QString &password = QString());
     bool redactAs(const QString &path, const QVector<RedactionArea> &areas,
@@ -361,6 +380,28 @@ public:
                      bool removeOriginalText, const QVector<TextSpan> &spans,
                      int *unsupportedCharacters = nullptr);
     bool formFieldsOnPage(int pageIndex, QVector<FormField> *fields);
+    bool nextFormFieldName(FormFieldType type, QString *name);
+    // On failure, documentMayHaveChanged indicates whether rollback is needed.
+    bool addFormField(int pageIndex, const QRectF &bounds, FormFieldType type,
+                      const QString &name, bool *documentMayHaveChanged = nullptr);
+    bool setFormFieldBounds(int pageIndex, int widgetIndex, const QRectF &bounds);
+    bool setFormFieldStyle(int pageIndex, int widgetIndex, const QString &fontFamily,
+                           const QColor &color, CheckMark mark, bool preserveFont = false,
+                           bool preserveColor = false, bool preserveMark = false);
+    bool setFormFieldOptions(int pageIndex, int widgetIndex, const QStringList &labels,
+                             const QStringList &values, int defaultIndex, bool multiSelect = false);
+    bool setListBoxValues(int pageIndex, int widgetIndex, const QStringList &values,
+                          bool *pageLocal = nullptr);
+    bool resetFormFields(int *resetCount, int *skippedCount);
+    bool setSignatureFieldImage(int pageIndex, int widgetIndex, const QByteArray &imageData);
+    bool radioGroupNames(QStringList *names);
+    bool addRadioButton(int pageIndex, const QRectF &bounds, const QString &group,
+                        const QString &option, QString *optionValue,
+                        bool *documentMayHaveChanged = nullptr);
+    bool setRadioButtonProperties(int pageIndex, int widgetIndex, const QString &group,
+                                  const QString &option, const QString &defaultValue);
+    bool renameFormField(int pageIndex, int widgetIndex, const QString &name);
+    bool deleteFormField(int pageIndex, int widgetIndex);
     bool formFieldAt(int pageIndex, const QPointF &point, FormField *field);
     bool setFormFieldValue(int pageIndex, int widgetIndex, const QString &value,
                            bool *pageLocal = nullptr);

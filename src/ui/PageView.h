@@ -26,6 +26,7 @@
 #include "RasterStore.h"
 
 class QComboBox;
+class QListWidget;
 class QLineEdit;
 class QPainterPath;
 class QPlainTextEdit;
@@ -41,6 +42,7 @@ class PageView : public QAbstractScrollArea
     Q_OBJECT
 public:
     enum class ZoomMode { Custom, FitToWidth, FitInView };
+    enum class FormFieldMode { Select, AddText, AddCheckBox, AddComboBox, AddListBox, AddRadioButton, AddSignature };
 
     enum class TextProperty { Family, Size, Color, Bold, Italic, Underline, Alignment };
 
@@ -67,19 +69,41 @@ public:
     };
 
     struct FormField {
-        enum class Type { None, Text, CheckBox, RadioButton, ComboBox, ListBox };
+        enum class Type { None, Text, CheckBox, RadioButton, ComboBox, ListBox, Signature };
 
         Type type = Type::None;
         QRectF bounds;
+        QRectF editBounds;
+        double fontSize = 12.0;
+        QString fontFamily = QStringLiteral("Helvetica");
+        QColor color = Qt::black;
+        PdfEditor::CheckMark checkMark = PdfEditor::CheckMark::Check;
+        QString name;
         QString value;
         QStringList options;
         QStringList optionValues;
+        QStringList selectedValues;
+        QString defaultValue;
+        bool hasDefaultValue = false;
         bool checked = false;
         bool readOnly = false;
         bool multiline = false;
         bool password = false;
         bool editableChoice = false;
+        bool editableListBox = false;
+        bool multiSelect = false;
+        bool visualSignature = false;
+        bool editableSignature = false;
+        int listTopIndex = 0;
+        bool editableRadioGroup = false;
+        QString radioOption;
+        QString radioValue;
         int widgetIndex = -1;
+    };
+
+    struct FormFieldSelection {
+        int page = -1;
+        FormField field;
     };
 
     explicit PageView(QWidget *parent = nullptr);
@@ -119,6 +143,8 @@ public:
         const std::function<bool(int, const QPointF &, FormField *)> &handler);
     void setFormFieldValueHandler(
         const std::function<bool(int, int, const QString &)> &handler);
+    void setListBoxValueHandler(
+        const std::function<bool(int, int, const QStringList &)> &handler);
     void setTextAnnotationHandler(
         const std::function<bool(int, const QPointF &, int *, QRectF *,
                                  PdfEditor::TextBoxContent *)> &handler);
@@ -148,6 +174,15 @@ public:
     void setDrawStyle(const DrawStyle &style);
     void setRedactionToolActive(bool active);
     void setSignatureToolActive(bool active);
+    void setFormFieldToolActive(bool active);
+    void setFormFieldMode(FormFieldMode mode);
+    void setSignatureFieldTarget(int page, int widgetIndex);
+    void selectFormField(int page, const QString &name, const QString &radioValue = QString());
+    int selectedFormPage() const { return m_selectedFormPage; }
+    FormField selectedFormField() const { return m_selectedFormField; }
+    QVector<FormFieldSelection> selectedFormFields() const;
+    void clearSelectedFormField();
+    void deleteSelectedFormField();
     bool hasRedactionAreas() const { return !m_redactionAreas.isEmpty(); }
     QVector<PdfEditor::RedactionArea> redactionAreas() const { return m_redactionAreas; }
     void clearRedactionAreas();
@@ -210,6 +245,16 @@ signals:
     void redactionToolChanged(bool active);
     void signaturePlacementRequested(int page, const QRectF &bounds);
     void signatureToolChanged(bool active);
+    void formFieldPlacementRequested(int page, const QRectF &bounds);
+    void formFieldToolChanged(bool active);
+    void formFieldSelectModeRequested();
+    void formFieldSelectionChanged(bool selected);
+    void formFieldBoundsChanged(int page, int widgetIndex, const QRectF &bounds);
+    void formFieldDeleteRequested(int page, int widgetIndex);
+    void formFieldsDeleteRequested();
+    void formFieldRenameRequested(int page, int widgetIndex, const QString &name);
+    void signatureFieldESignRequested(int page, int widgetIndex);
+    void signatureFieldDigitalSignRequested(int page, int widgetIndex);
     void textSelected();
     void openRequested();
     void externalLinkRequested(const QUrl &url);
@@ -313,6 +358,9 @@ private:
     void drawSearchResults(QPainter &painter, int page, const QRect &pageRect,
                            const PdfEditor::SearchResult &current);
     void drawFormFieldOverlays(QPainter &painter, int page, const QRect &pageRect);
+    bool selectFormFieldAt(int page, const QPointF &point);
+    QRectF selectedFormFieldViewportBounds() const;
+    int formFieldResizeHandleAt(const QPoint &pos) const;
     void drawStroke(QPainter &painter, const Stroke &stroke, const QRect &pageRect);
     void drawEmptyState(QPainter &painter, const QRect &exposed);
     void drawPageRaster(QPainter &painter, int page, const QRect &target,
@@ -360,6 +408,7 @@ private:
     void positionFormEditor();
     void finishFormEditor(bool commit);
     QString formEditorValue() const;
+    QStringList formEditorListValues() const;
     void commitStrokes();
 
     void finishImage(bool commit);
@@ -486,6 +535,18 @@ private:
     int m_redactionHighlight = -1;
 
     bool m_signatureTool = false;
+    bool m_formFieldTool = false;
+    FormFieldMode m_formFieldMode = FormFieldMode::Select;
+    int m_selectedFormPage = -1;
+    int m_signatureFieldTargetPage = -1;
+    int m_signatureFieldTargetIndex = -1;
+    FormField m_selectedFormField;
+    QVector<FormFieldSelection> m_additionalFormSelections;
+    QRectF m_formOriginalBounds;
+    QPointF m_formMoveStart;
+    bool m_formMoving = false;
+    int m_formResizeCorner = -1;
+    QPoint m_formPressViewport;
     bool m_signatureDrawing = false;
     int m_signaturePage = -1;
     QPointF m_signatureStart;
@@ -522,6 +583,7 @@ private:
     QTimer *m_autoScroll = nullptr;
     std::function<bool(int, const QPointF &, FormField *)> m_formFieldHandler;
     std::function<bool(int, int, const QString &)> m_formFieldValueHandler;
+    std::function<bool(int, int, const QStringList &)> m_listBoxValueHandler;
     std::function<bool(int, const QPointF &, int *, QRectF *,
                        PdfEditor::TextBoxContent *)>
         m_textAnnotationHandler;
@@ -551,7 +613,9 @@ private:
     QLineEdit *m_formLineEditor = nullptr;
     QPlainTextEdit *m_formTextEditor = nullptr;
     QComboBox *m_formChoiceEditor = nullptr;
+    QListWidget *m_formListEditor = nullptr;
     FormField m_activeFormField;
     int m_formEditorPage = -1;
     QString m_formEditorInitialValue;
+    QStringList m_formEditorInitialValues;
 };

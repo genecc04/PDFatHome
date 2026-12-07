@@ -51,11 +51,21 @@ ColorMenuButton::ColorMenuButton(const QColor &initial, QWidget *parent)
 
 void ColorMenuButton::setColor(const QColor &color)
 {
-    if (!color.isValid() || color == m_color)
+    if (!color.isValid() || (color == m_color && !m_mixed))
         return;
+    m_mixed = false;
     m_color = color;
+    setText(QString());
+    setToolButtonStyle(Qt::ToolButtonIconOnly);
     setIcon(swatch(m_color));
     emit colorChanged(m_color);
+}
+
+void ColorMenuButton::setMixed()
+{
+    m_mixed = true;
+    setText("Mixed");
+    setToolButtonStyle(Qt::ToolButtonTextOnly);
 }
 
 void ColorMenuButton::chooseCustomColor()

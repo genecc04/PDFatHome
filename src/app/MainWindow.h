@@ -20,12 +20,15 @@ class QDockWidget;
 class QDragEnterEvent;
 class QDropEvent;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QComboBox;
 class QMenu;
 class QFrame;
 class QSlider;
 class QSpinBox;
+class QRadioButton;
+class QPushButton;
 class QTimer;
 class QToolButton;
 class BookmarkPane;
@@ -92,7 +95,8 @@ private:
     bool saveAs();
     void optimizePdf();
     void applyRedactions();
-    void signDocument(int page, const QRectF &bounds);
+    void signDocument(int page, const QRectF &bounds, int widgetIndex = -1,
+                      const QString &fieldName = QString(), bool replaceVisual = false);
     void showDigitalSignatures();
     void addTypedESignature();
     void drawESignature();
@@ -102,6 +106,9 @@ private:
     void showESignatureMenu(const QPoint &position);
     void saveESignature(const QImage &image, const QString &name);
     void beginESignaturePlacement(const QImage &image);
+    void selectSignatureField(int page, const PdfEditor::FormField &field);
+    void clearSignatureFieldTarget();
+    void signatureFieldContextAction(int page, int widgetIndex, bool digital);
     void goToPage(int page);
     bool showFile(const QString &path, int page, bool reportErrors = true,
                   bool preserveRasterPreviews = false, bool forceReload = false,
@@ -151,7 +158,14 @@ private:
                            const QImage &image);
     void exportPages(const QString &format);
     bool fillFormField(int page, const QPointF &point, PageView::FormField *field);
+    void addFormField(int page, const QRectF &bounds);
+    void moveFormField(int page, int widgetIndex, const QRectF &bounds);
+    void deleteFormField(int page, int widgetIndex);
+    void renameFormField(int page, int widgetIndex, const QString &name);
     bool commitFormField(int page, int widgetIndex, const QString &value);
+    bool commitListBox(int page, int widgetIndex, const QStringList &values);
+    void resetFormFields();
+    void deleteSelectedFormFields();
     bool refreshFormFieldOverlays(int firstPage = -1, int lastPage = -1);
     void undo();
     void redo();
@@ -208,6 +222,17 @@ private:
     QAction *m_redoAction = nullptr;
     QAction *m_highlightAction = nullptr;
     QAction *m_addTextAction = nullptr;
+    QAction *m_addFormFieldAction = nullptr;
+    QAction *m_resetFormAction = nullptr;
+    QRadioButton *m_formSelectChoice = nullptr;
+    QRadioButton *m_formTextChoice = nullptr;
+    QRadioButton *m_formCheckBoxChoice = nullptr;
+    QRadioButton *m_formComboBoxChoice = nullptr;
+    QRadioButton *m_formListBoxChoice = nullptr;
+    QRadioButton *m_formRadioChoice = nullptr;
+    QRadioButton *m_formSignatureChoice = nullptr;
+    QComboBox *m_radioGroupChoice = nullptr;
+    QLineEdit *m_radioOptionInput = nullptr;
     QAction *m_deleteTextAction = nullptr;
     QAction *m_deleteImageAction = nullptr;
     QAction *m_rotateLeftAction = nullptr;
@@ -221,6 +246,12 @@ private:
     QAction *m_esignAction = nullptr;
     QListWidget *m_signatureList = nullptr;
     QLabel *m_signatureEmptyLabel = nullptr;
+    QLabel *m_signatureFieldLabel = nullptr;
+    QPushButton *m_cancelSignatureFieldButton = nullptr;
+    int m_signatureFieldPage = -1;
+    int m_signatureFieldIndex = -1;
+    QString m_signatureFieldName;
+    QString m_signatureFieldHistory;
     QAction *m_cropImageAction = nullptr;
     QAction *m_cancelImageAction = nullptr;
     QString m_newPassword;

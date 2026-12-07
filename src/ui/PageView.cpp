@@ -13,6 +13,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QFontMetricsF>
+#include <QListWidget>
 #include <QContextMenuEvent>
 #include <QCursor>
 #include <QDebug>
@@ -87,6 +89,16 @@ constexpr int kLoadingTopMargin = 16;
 using Geometry::pointSegmentDistanceSquared;
 using Geometry::segmentDistanceSquared;
 
+bool selectableFormField(const PageView::FormField &field)
+{
+    using Type = PageView::FormField::Type;
+    return field.type == Type::Text || field.type == Type::CheckBox
+        || field.type == Type::ComboBox
+        || (field.type == Type::Signature && field.editableSignature)
+        || (field.type == Type::ListBox && field.editableListBox)
+        || (field.type == Type::RadioButton && field.editableRadioGroup);
+}
+
 void drawSelectionFrame(QPainter &painter, const QRectF &bounds, const QBrush &fill)
 {
     painter.save();
@@ -112,6 +124,30 @@ void drawDashedRegion(QPainter &painter, const QRectF &bounds, const QColor &lin
     painter.setBrush(fill);
     painter.drawRect(bounds);
     painter.restore();
+}
+
+QFont formTextFont(QFont font, qreal size, qreal scale, const QSizeF &bounds,
+                   const QString &text)
+{
+    if (size > 0) {
+        font.setPixelSize(qMax(1, qRound(size * scale)));
+        return font;
+    }
+
+    int low = 1;
+    int high = qMax(1, qFloor(bounds.height()));
+    while (low < high) {
+        const int candidate = (low + high + 1) / 2;
+        font.setPixelSize(candidate);
+        const QFontMetricsF metrics(font);
+        if (metrics.height() <= qMax(1.0, bounds.height() - 6)
+            && metrics.horizontalAdvance(text) <= qMax(1.0, bounds.width() - 6))
+            low = candidate;
+        else
+            high = candidate - 1;
+    }
+    font.setPixelSize(low);
+    return font;
 }
 
 const int kRunFamilyProperty = QTextFormat::UserProperty + 1;
@@ -595,6 +631,7 @@ void PageView::onDocumentChanged(bool preserveRasterPreviews, const QVector<QSiz
     m_pendingImageStampPreview = ImageStampPreview();
     setRedactionToolActive(false);
     setSignatureToolActive(false);
+    setFormFieldToolActive(false);
     clearRedactionAreas();
 
     const bool hadStrokes = !m_strokes.isEmpty();
@@ -1212,10 +1249,16 @@ void PageView::drawFormFieldOverlays(QPainter &painter, int page, const QRect &p
             overlay.field.bounds.height() * m_scale);
         painter.save();
         painter.setClipRect(pageRect, Qt::IntersectClip);
+        if (overlay.field.type == FormField::Type::Signature
+            && (overlay.field.visualSignature || !overlay.field.editableSignature)) {
+            painter.restore();
+            continue;
+        }
         painter.fillRect(bounds, Qt::white);
         painter.setPen(QPen(QColor(130, 130, 130), 1));
 
-        QString text = overlay.field.value;
+        QString text = overlay.field.type == FormField::Type::Signature
+                           ? QStringLiteral("Sign here") : overlay.field.value;
         if (overlay.field.password)
             text = QString(text.size(), QLatin1Char('*'));
         if (overlay.field.type == FormField::Type::ComboBox
@@ -1229,21 +1272,33 @@ void PageView::drawFormFieldOverlays(QPainter &painter, int page, const QRect &p
             painter.setBrush(Qt::NoBrush);
             painter.drawRect(bounds.adjusted(0.5, 0.5, -0.5, -0.5));
             if (overlay.field.checked) {
-                painter.setPen(QPen(Qt::black, qMax(1.0, bounds.width() * 0.09),
+                painter.setPen(QPen(overlay.field.color, qMax(1.0, bounds.width() * 0.09),
                                     Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                painter.drawLine(QPointF(bounds.left() + bounds.width() * 0.22,
-                                         bounds.center().y()),
-                                 QPointF(bounds.left() + bounds.width() * 0.43,
-                                         bounds.bottom() - bounds.height() * 0.24));
-                painter.drawLine(QPointF(bounds.left() + bounds.width() * 0.43,
-                                         bounds.bottom() - bounds.height() * 0.24),
-                                 QPointF(bounds.right() - bounds.width() * 0.16,
-                                         bounds.top() + bounds.height() * 0.2));
+                if (overlay.field.checkMark == PdfEditor::CheckMark::Shade) {
+                    painter.fillRect(bounds.adjusted(bounds.width() * .2, bounds.height() * .2,
+                                                     -bounds.width() * .2, -bounds.height() * .2),
+                                     overlay.field.color);
+                } else if (overlay.field.checkMark == PdfEditor::CheckMark::Cross) {
+                    painter.drawLine(bounds.topLeft() + QPointF(bounds.width() * .23, bounds.height() * .23),
+                                     bounds.bottomRight() - QPointF(bounds.width() * .23, bounds.height() * .23));
+                    painter.drawLine(QPointF(bounds.left() + bounds.width() * .23, bounds.bottom() - bounds.height() * .23),
+                                     QPointF(bounds.right() - bounds.width() * .23, bounds.top() + bounds.height() * .23));
+                } else {
+                    painter.drawLine(QPointF(bounds.left() + bounds.width() * 0.22,
+                                             bounds.center().y()),
+                                     QPointF(bounds.left() + bounds.width() * 0.43,
+                                             bounds.bottom() - bounds.height() * 0.24));
+                    painter.drawLine(QPointF(bounds.left() + bounds.width() * 0.43,
+                                             bounds.bottom() - bounds.height() * 0.24),
+                                     QPointF(bounds.right() - bounds.width() * 0.16,
+                                             bounds.top() + bounds.height() * 0.2));
+                }
             }
             painter.restore();
             continue;
         }
         if (overlay.field.type == FormField::Type::RadioButton) {
+            painter.setRenderHint(QPainter::Antialiasing, true);
             painter.setBrush(Qt::NoBrush);
             painter.drawEllipse(bounds.adjusted(0.5, 0.5, -0.5, -0.5));
             if (overlay.field.checked) {
@@ -1257,14 +1312,46 @@ void PageView::drawFormFieldOverlays(QPainter &painter, int page, const QRect &p
             painter.restore();
             continue;
         }
+        if (overlay.field.type == FormField::Type::ListBox && overlay.field.editableListBox) {
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(bounds.adjusted(0.5, 0.5, -0.5, -0.5));
+            painter.setClipRect(bounds.adjusted(1, 1, -1, -1), Qt::IntersectClip);
+            QFont font(QStringLiteral("Helvetica"));
+            font.setPixelSize(qMax(1, qRound(12 * m_scale)));
+            painter.setFont(font);
+            const QFontMetricsF metrics(font);
+            const qreal rowHeight = 12.0 * 1.116 * m_scale;
+            for (int i = overlay.field.listTopIndex; i < overlay.field.options.size(); ++i) {
+                const QRectF row(bounds.left() + m_scale, bounds.top() + 2 * m_scale
+                                 + (i - overlay.field.listTopIndex) * rowHeight,
+                                 bounds.width() - 2 * m_scale, rowHeight);
+                if (row.top() >= bounds.bottom())
+                    break;
+                if (overlay.field.selectedValues.contains(overlay.field.optionValues.value(i)))
+                    painter.fillRect(row, QColor(166, 204, 255));
+                painter.setPen(Qt::black);
+                painter.drawText(row.adjusted(2 * m_scale, 0, -2 * m_scale, 0),
+                                 Qt::AlignLeft | Qt::AlignVCenter,
+                                 metrics.elidedText(overlay.field.options[i], Qt::ElideRight,
+                                                    qMax(0, int(row.width() - 4 * m_scale))));
+            }
+            painter.restore();
+            continue;
+        }
 
         painter.setBrush(Qt::NoBrush);
         painter.drawRect(bounds.adjusted(0.5, 0.5, -0.5, -0.5));
-        const qreal fontSize = qBound(6.0, bounds.height() * 0.58, 18.0);
         QFont font = painter.font();
-        font.setPixelSize(qMax(1, qRound(fontSize)));
+        if (overlay.field.type == FormField::Type::Text)
+            font.setFamily(overlay.field.fontFamily);
+        if (overlay.field.type == FormField::Type::Text && !overlay.field.multiline) {
+            font = formTextFont(font, overlay.field.fontSize, m_scale, bounds.size(), text);
+        } else {
+            const qreal fontSize = qBound(6.0, bounds.height() * 0.58, 18.0);
+            font.setPixelSize(qMax(1, qRound(fontSize)));
+        }
         painter.setFont(font);
-        painter.setPen(Qt::black);
+        painter.setPen(overlay.field.type == FormField::Type::Text ? overlay.field.color : QColor(Qt::black));
         const qreal arrowWidth = qMin(18.0, qMax(12.0, bounds.height() * 0.9));
         const qreal rightPadding = overlay.field.type == FormField::Type::ComboBox
                                        ? arrowWidth + 3 : 3;
@@ -1295,6 +1382,42 @@ void PageView::drawFormFieldOverlays(QPainter &painter, int page, const QRect &p
         }
         painter.restore();
     }
+    if (m_signatureFieldTargetPage == page) {
+        for (const FormFieldOverlay &overlay : std::as_const(m_formFieldOverlays)) {
+            if (overlay.page == page && overlay.field.widgetIndex == m_signatureFieldTargetIndex
+                && overlay.field.type == FormField::Type::Signature) {
+                painter.save();
+                painter.setClipRect(pageRect, Qt::IntersectClip);
+                painter.setPen(QPen(QColor(0, 76, 153), 2));
+                painter.setBrush(Qt::NoBrush);
+                painter.drawRect(pageToViewport(pageRect, overlay.field.editBounds));
+                painter.restore();
+                break;
+            }
+        }
+    }
+    if (!m_formFieldTool)
+        return;
+
+    painter.save();
+    painter.setClipRect(pageRect, Qt::IntersectClip);
+    for (const FormFieldSelection &selection : selectedFormFields()) {
+        if (selection.page != page)
+            continue;
+        const QRectF bounds = pageToViewport(pageRect, selection.field.editBounds);
+        painter.setPen(QPen(QColor(0, 76, 153), 2));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(bounds);
+        if (m_additionalFormSelections.isEmpty()) {
+            painter.setBrush(Qt::white);
+            const QPointF corners[] = {
+                bounds.topLeft(), bounds.topRight(), bounds.bottomLeft(), bounds.bottomRight()
+            };
+            for (const QPointF &corner : corners)
+                painter.drawRect(QRectF(corner - QPointF(4, 4), QSizeF(8, 8)));
+        }
+    }
+    painter.restore();
 }
 
 // painting
@@ -1928,6 +2051,17 @@ void PageView::keyPressEvent(QKeyEvent *event)
         setSignatureToolActive(false);
         return;
     }
+    if (event->key() == Qt::Key_Escape && m_formFieldTool) {
+        if (m_formFieldMode != FormFieldMode::Select)
+            emit formFieldSelectModeRequested();
+        else
+            setFormFieldToolActive(false);
+        return;
+    }
+    if (event->key() == Qt::Key_Delete && m_formFieldTool && m_selectedFormPage >= 0) {
+        deleteSelectedFormField();
+        return;
+    }
     if (event->key() == Qt::Key_Delete && m_selectedTextAnnotationPage >= 0) {
         deleteSelectedTextAnnotation();
         return;
@@ -2115,14 +2249,66 @@ void PageView::copySelection()
 
 void PageView::contextMenuEvent(QContextMenuEvent *event)
 {
-    if (m_loading)
+    if (m_loading || m_interactionBlocked)
         return;
+
+    if (m_formFieldTool) {
+        if (m_formFieldMode != FormFieldMode::Select)
+            return;
+        const int page = pageAtViewportPoint(event->pos());
+        if (page < 0 || !selectFormFieldAt(page, pagePointFor(page, event->pos())))
+            return;
+        QMenu menu(this);
+        QAction *rename = menu.addAction("Rename field...");
+        QAction *esign = nullptr;
+        QAction *digital = nullptr;
+        if (m_selectedFormField.type == FormField::Type::Signature) {
+            menu.addSeparator();
+            esign = menu.addAction("E-sign");
+            digital = menu.addAction("Digital signature...");
+        }
+        const int widgetIndex = m_selectedFormField.widgetIndex;
+        const QString name = m_selectedFormField.name;
+        const QAction *chosen = menu.exec(event->globalPos());
+        if (chosen && chosen == rename)
+            emit formFieldRenameRequested(page, widgetIndex, name);
+        else if (chosen && chosen == esign)
+            emit signatureFieldESignRequested(page, widgetIndex);
+        else if (chosen && chosen == digital)
+            emit signatureFieldDigitalSignRequested(page, widgetIndex);
+        return;
+    }
 
     if (m_textTool || m_drawTool || m_redactionTool || m_signatureTool || m_editor
         || m_imageAwaiting || m_imageActive)
         return;
 
     const int page = pageAtViewportPoint(event->pos());
+    if (page >= 0) {
+        const QPointF point = pagePointFor(page, event->pos());
+        for (const FormFieldOverlay &overlay : std::as_const(m_formFieldOverlays)) {
+            if (overlay.page != page || !overlay.field.bounds.contains(point))
+                continue;
+            if (overlay.field.type == FormField::Type::Signature) {
+                QMenu menu(this);
+                QAction *esign = menu.addAction("E-sign");
+                QAction *digital = menu.addAction("Digital signature...");
+                const int widgetIndex = overlay.field.widgetIndex;
+                const QAction *chosen = menu.exec(event->globalPos());
+                if (chosen == esign || chosen == digital) {
+                    clearSelectedTextAnnotation();
+                    clearSelectedImageStamp();
+                    clearSelection();
+                }
+                if (chosen == esign)
+                    emit signatureFieldESignRequested(page, widgetIndex);
+                else if (chosen == digital)
+                    emit signatureFieldDigitalSignRequested(page, widgetIndex);
+                return;
+            }
+            break;
+        }
+    }
     int annotationId = 0;
     QRectF annotationBounds;
     PdfEditor::TextBoxContent annotationContent;
@@ -2234,6 +2420,150 @@ void PageView::setSignatureToolActive(bool active)
                                  : (m_textTool ? Qt::IBeamCursor : Qt::ArrowCursor));
     viewport()->update();
     emit signatureToolChanged(active);
+}
+
+void PageView::setFormFieldToolActive(bool active)
+{
+    if (m_formFieldTool == active)
+        return;
+    m_formFieldTool = active;
+    m_signatureDrawing = false;
+    m_signaturePage = -1;
+    m_signaturePreview = QRectF();
+    if (active) {
+        cancelImagePlacement();
+        clearSelection();
+        clearSelectedTextAnnotation();
+        clearSelectedImageStamp();
+        m_pressedLinkPage = -1;
+        m_pressedLinkUrl = QUrl();
+        m_pressedLinkDestinationPage = -1;
+        m_pressedLinkLocation = QPointF();
+        setHoveredLink(QUrl());
+        setFocus();
+    } else {
+        clearSelectedFormField();
+    }
+    viewport()->setCursor(active && m_formFieldMode != FormFieldMode::Select ? Qt::CrossCursor
+                                 : (m_textTool ? Qt::IBeamCursor : Qt::ArrowCursor));
+    viewport()->update();
+    emit formFieldToolChanged(active);
+}
+
+void PageView::setFormFieldMode(FormFieldMode mode)
+{
+    m_formFieldMode = mode;
+    m_signatureDrawing = false;
+    m_signaturePage = -1;
+    m_signaturePreview = QRectF();
+    if (mode != FormFieldMode::Select)
+        clearSelectedFormField();
+    if (m_formFieldTool) {
+        viewport()->setCursor(mode == FormFieldMode::Select ? Qt::ArrowCursor : Qt::CrossCursor);
+        setFocus();
+    }
+    viewport()->update();
+}
+
+void PageView::setSignatureFieldTarget(int page, int widgetIndex)
+{
+    m_signatureFieldTargetPage = page;
+    m_signatureFieldTargetIndex = widgetIndex;
+    viewport()->update();
+}
+
+void PageView::clearSelectedFormField()
+{
+    const bool selected = m_selectedFormPage >= 0;
+    m_selectedFormPage = -1;
+    m_selectedFormField = FormField();
+    m_additionalFormSelections.clear();
+    m_formMoving = false;
+    m_formResizeCorner = -1;
+    if (selected)
+        emit formFieldSelectionChanged(false);
+    viewport()->update();
+}
+
+QVector<PageView::FormFieldSelection> PageView::selectedFormFields() const
+{
+    QVector<FormFieldSelection> result;
+    if (m_selectedFormPage >= 0)
+        result.append({m_selectedFormPage, m_selectedFormField});
+    result += m_additionalFormSelections;
+    return result;
+}
+
+void PageView::selectFormField(int page, const QString &name, const QString &radioValue)
+{
+    for (const FormFieldOverlay &overlay : std::as_const(m_formFieldOverlays)) {
+        if (overlay.page == page && overlay.field.name == name
+            && (radioValue.isEmpty() || overlay.field.radioValue == radioValue)) {
+            m_selectedFormPage = page;
+            m_selectedFormField = overlay.field;
+            m_additionalFormSelections.clear();
+            emit formFieldSelectionChanged(true);
+            viewport()->update();
+            return;
+        }
+    }
+    clearSelectedFormField();
+}
+
+bool PageView::selectFormFieldAt(int page, const QPointF &point)
+{
+    for (auto it = m_formFieldOverlays.crbegin(); it != m_formFieldOverlays.crend(); ++it) {
+        if (it->page == page
+            && selectableFormField(it->field)
+            && it->field.editBounds.contains(point)) {
+            m_selectedFormPage = page;
+            m_selectedFormField = it->field;
+            m_additionalFormSelections.clear();
+            emit formFieldSelectionChanged(true);
+            viewport()->update();
+            return true;
+        }
+    }
+    clearSelectedFormField();
+    return false;
+}
+
+void PageView::deleteSelectedFormField()
+{
+    if (!m_formFieldTool || m_selectedFormPage < 0)
+        return;
+    if (!m_additionalFormSelections.isEmpty()) {
+        emit formFieldsDeleteRequested();
+        return;
+    }
+    const int page = m_selectedFormPage;
+    const int widgetIndex = m_selectedFormField.widgetIndex;
+    clearSelectedFormField();
+    emit formFieldDeleteRequested(page, widgetIndex);
+}
+
+QRectF PageView::selectedFormFieldViewportBounds() const
+{
+    if (m_selectedFormPage < 0 || m_selectedFormPage >= m_pageRects.size())
+        return {};
+    return pageToViewport(pageRectInViewport(m_selectedFormPage), m_selectedFormField.editBounds);
+}
+
+int PageView::formFieldResizeHandleAt(const QPoint &pos) const
+{
+    const QRectF bounds = selectedFormFieldViewportBounds();
+    if (bounds.isEmpty())
+        return -1;
+    const QPointF corners[] = {
+        bounds.topLeft(), bounds.topRight(), bounds.bottomLeft(), bounds.bottomRight()
+    };
+    const qreal radius = qMin(7.0, qMax(2.0, qMin(bounds.width(), bounds.height()) / 4.0));
+    for (int i = 0; i < 4; ++i) {
+        if (QRectF(corners[i] - QPointF(radius, radius),
+                   QSizeF(radius * 2, radius * 2)).contains(pos))
+            return i;
+    }
+    return -1;
 }
 
 void PageView::clearRedactionAreas()
@@ -2704,7 +3034,7 @@ bool PageView::canRestyleSelectedTextAnnotation() const
 {
     return m_selectedTextAnnotationPage >= 0 && !m_editor && !m_movingTextAnnotation
            && !m_resizingTextAnnotation && !m_textTool && !m_drawTool && !m_redactionTool
-           && !m_signatureTool && !m_reconstruction->isActive();
+           && !m_signatureTool && !m_formFieldTool && !m_reconstruction->isActive();
 }
 
 void PageView::applySelectedTextAnnotationProperty(const TextStyle &style,
@@ -2741,6 +3071,12 @@ void PageView::setFormFieldValueHandler(
     const std::function<bool(int, int, const QString &)> &handler)
 {
     m_formFieldValueHandler = handler;
+}
+
+void PageView::setListBoxValueHandler(
+    const std::function<bool(int, int, const QStringList &)> &handler)
+{
+    m_listBoxValueHandler = handler;
 }
 
 void PageView::setTextAnnotationHandler(
@@ -2926,6 +3262,46 @@ int PageView::textAnnotationResizeHandleAt(const QPoint &pos) const
 
 void PageView::setFormFields(int page, const QVector<FormField> &fields)
 {
+    bool selectionChanged = false;
+    for (int i = m_additionalFormSelections.size() - 1; i >= 0; --i) {
+        FormFieldSelection &selection = m_additionalFormSelections[i];
+        if (selection.page != page)
+            continue;
+        bool found = false;
+        for (const FormField &field : fields) {
+            if (field.widgetIndex == selection.field.widgetIndex
+                && field.name == selection.field.name && field.type == selection.field.type) {
+                selection.field = field;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            m_additionalFormSelections.removeAt(i);
+            selectionChanged = true;
+        }
+    }
+    if (m_selectedFormPage == page) {
+        bool found = false;
+        for (const FormField &field : fields) {
+            if (field.widgetIndex == m_selectedFormField.widgetIndex
+                && field.name == m_selectedFormField.name && field.type == m_selectedFormField.type) {
+                m_selectedFormField = field;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (m_additionalFormSelections.isEmpty()) {
+                clearSelectedFormField();
+            } else {
+                const FormFieldSelection next = m_additionalFormSelections.takeFirst();
+                m_selectedFormPage = next.page;
+                m_selectedFormField = next.field;
+                selectionChanged = true;
+            }
+        }
+    }
     for (int i = m_formFieldOverlays.size() - 1; i >= 0; --i) {
         if (m_formFieldOverlays.at(i).page == page)
             m_formFieldOverlays.removeAt(i);
@@ -2940,17 +3316,21 @@ void PageView::setFormFields(int page, const QVector<FormField> &fields)
         case FormField::Type::RadioButton:
         case FormField::Type::ComboBox:
         case FormField::Type::ListBox:
+        case FormField::Type::Signature:
             m_formFieldOverlays.append(overlay);
             break;
         case FormField::Type::None:
             break;
         }
     }
+    if (selectionChanged)
+        emit formFieldSelectionChanged(m_selectedFormPage >= 0);
     viewport()->update();
 }
 
 void PageView::clearFormFieldOverlays()
 {
+    clearSelectedFormField();
     if (m_formFieldOverlays.isEmpty())
         return;
     m_formFieldOverlays.clear();
@@ -2970,7 +3350,9 @@ bool PageView::hasPendingChanges() const
                    || m_editorBox != m_editorOriginalBox;
         return !text.trimmed().isEmpty();
     }
-    return m_formEditor && formEditorValue() != m_formEditorInitialValue;
+    return m_formEditor && (m_formListEditor
+        ? formEditorListValues() != m_formEditorInitialValues
+        : formEditorValue() != m_formEditorInitialValue);
 }
 
 // mouse
@@ -2987,8 +3369,13 @@ void PageView::mousePressEvent(QMouseEvent *event)
     if (m_reconstruction->handleMousePress(event))
         return;
 
-    if (m_formEditor)
+    if (m_formEditor) {
         finishFormEditor(true);
+        if (m_interactionBlocked || m_formEditor) {
+            event->accept();
+            return;
+        }
+    }
 
     if (m_editor) {
         finishEditor(true);
@@ -3010,12 +3397,93 @@ void PageView::mousePressEvent(QMouseEvent *event)
         return;
     }
 
-    if (m_signatureTool) {
+    if (m_formFieldTool && m_formFieldMode == FormFieldMode::Select) {
+        if (event->button() == Qt::LeftButton) {
+            setFocus();
+            if (event->modifiers() & Qt::ShiftModifier) {
+                const int page = pageAtViewportPoint(pos);
+                if (page >= 0) {
+                    const QPointF point = pagePointFor(page, pos);
+                    for (auto it = m_formFieldOverlays.crbegin(); it != m_formFieldOverlays.crend(); ++it) {
+                        if (it->page != page || !selectableFormField(it->field)
+                            || !it->field.editBounds.contains(point))
+                            continue;
+                        if (m_selectedFormPage == page
+                            && m_selectedFormField.widgetIndex == it->field.widgetIndex) {
+                            if (m_additionalFormSelections.isEmpty()) {
+                                clearSelectedFormField();
+                                return;
+                            }
+                            const FormFieldSelection next = m_additionalFormSelections.takeFirst();
+                            m_selectedFormPage = next.page;
+                            m_selectedFormField = next.field;
+                        } else {
+                            int existing = -1;
+                            for (int i = 0; i < m_additionalFormSelections.size(); ++i) {
+                                const FormFieldSelection &selected = m_additionalFormSelections[i];
+                                if (selected.page == page && selected.field.widgetIndex == it->field.widgetIndex) {
+                                    existing = i;
+                                    break;
+                                }
+                            }
+                            if (existing >= 0)
+                                m_additionalFormSelections.removeAt(existing);
+                            else if (m_selectedFormPage < 0) {
+                                m_selectedFormPage = page;
+                                m_selectedFormField = it->field;
+                            } else {
+                                m_additionalFormSelections.append({page, it->field});
+                            }
+                        }
+                        emit formFieldSelectionChanged(true);
+                        viewport()->update();
+                        break;
+                    }
+                }
+                event->accept();
+                return;
+            }
+            if (!m_additionalFormSelections.isEmpty()) {
+                clearSelectedFormField();
+                const int page = pageAtViewportPoint(pos);
+                if (page >= 0)
+                    selectFormFieldAt(page, pagePointFor(page, pos));
+                event->accept();
+                return;
+            }
+            const int corner = formFieldResizeHandleAt(pos);
+            if (corner >= 0) {
+                m_formResizeCorner = corner;
+                m_formOriginalBounds = m_selectedFormField.editBounds;
+            } else if (m_selectedFormPage >= 0
+                       && selectedFormFieldViewportBounds().contains(pos)) {
+                m_formMoving = true;
+                m_formOriginalBounds = m_selectedFormField.editBounds;
+                m_formMoveStart = pagePointFor(m_selectedFormPage, pos);
+            } else {
+                clearSelectedFormField();
+                const int page = pageAtViewportPoint(pos);
+                if (page >= 0) {
+                    const QPointF point = pagePointFor(page, pos);
+                    if (selectFormFieldAt(page, point)) {
+                        m_formMoving = true;
+                        m_formOriginalBounds = m_selectedFormField.editBounds;
+                        m_formMoveStart = point;
+                    }
+                }
+            }
+        }
+        event->accept();
+        return;
+    }
+
+    if (m_signatureTool || m_formFieldTool) {
         if (event->button() == Qt::LeftButton) {
             const int page = pageAtViewportPoint(pos);
             if (page >= 0) {
                 m_signaturePage = page;
                 m_signatureStart = pagePointFor(page, pos);
+                m_formPressViewport = pos;
                 m_signaturePreview = QRectF(m_signatureStart, QSizeF());
                 m_signatureDrawing = true;
                 viewport()->update();
@@ -3333,7 +3801,35 @@ void PageView::mouseMoveEvent(QMouseEvent *event)
         }
         return;
     }
-    if (m_signatureTool) {
+    if (m_formFieldTool && m_formFieldMode == FormFieldMode::Select) {
+        if (m_selectedFormPage >= 0 && (m_formMoving || m_formResizeCorner >= 0)) {
+            const QPointF point = pagePointFor(m_selectedFormPage, pos);
+            const QSizeF size = m_pageSizes.at(m_selectedFormPage);
+            QRectF bounds = m_formOriginalBounds;
+            if (m_formMoving) {
+                const QPointF delta = point - m_formMoveStart;
+                bounds.moveLeft(qBound(0.0, bounds.left() + delta.x(),
+                                       qMax(0.0, size.width() - bounds.width())));
+                bounds.moveTop(qBound(0.0, bounds.top() + delta.y(),
+                                      qMax(0.0, size.height() - bounds.height())));
+            } else {
+                const qreal x = qBound(0.0, point.x(), size.width());
+                const qreal y = qBound(0.0, point.y(), size.height());
+                if (m_formResizeCorner == 0 || m_formResizeCorner == 2)
+                    bounds.setLeft(qMin(x, bounds.right() - 6.0));
+                else
+                    bounds.setRight(qMax(x, bounds.left() + 6.0));
+                if (m_formResizeCorner == 0 || m_formResizeCorner == 1)
+                    bounds.setTop(qMin(y, bounds.bottom() - 6.0));
+                else
+                    bounds.setBottom(qMax(y, bounds.top() + 6.0));
+            }
+            m_selectedFormField.editBounds = bounds;
+            viewport()->update();
+        }
+        return;
+    }
+    if (m_signatureTool || m_formFieldTool) {
         if (m_signatureDrawing && m_signaturePage >= 0
             && m_signaturePage < m_pageSizes.size()) {
             QPointF end = pagePointFor(m_signaturePage, pos);
@@ -3609,7 +4105,19 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
         return;
     }
 
-    if (m_signatureTool) {
+    if (m_formFieldTool && m_formFieldMode == FormFieldMode::Select) {
+        if (event->button() == Qt::LeftButton
+            && (m_formMoving || m_formResizeCorner >= 0)) {
+            m_formMoving = false;
+            m_formResizeCorner = -1;
+            if (m_selectedFormPage >= 0 && m_selectedFormField.editBounds != m_formOriginalBounds)
+                emit formFieldBoundsChanged(m_selectedFormPage, m_selectedFormField.widgetIndex,
+                                            m_selectedFormField.editBounds);
+        }
+        event->accept();
+        return;
+    }
+    if (m_signatureTool || m_formFieldTool) {
         if (m_signatureDrawing && event->button() == Qt::LeftButton
             && m_signaturePage >= 0 && m_signaturePage < m_pageSizes.size()) {
             QPointF end = pagePointFor(m_signaturePage,
@@ -3617,13 +4125,31 @@ void PageView::mouseReleaseEvent(QMouseEvent *event)
             const QSizeF pageSize = m_pageSizes.at(m_signaturePage);
             end.setX(qBound(0.0, end.x(), pageSize.width()));
             end.setY(qBound(0.0, end.y(), pageSize.height()));
-            const QRectF bounds = QRectF(m_signatureStart, end).normalized();
+            QRectF bounds = QRectF(m_signatureStart, end).normalized();
+            if (m_formFieldTool
+                && (event->position().toPoint() - m_formPressViewport).manhattanLength()
+                       < QApplication::startDragDistance()) {
+                const QSizeF defaultSize = (m_formFieldMode == FormFieldMode::AddCheckBox
+                                             || m_formFieldMode == FormFieldMode::AddRadioButton)
+                                               ? QSizeF(14, 14)
+                                               : m_formFieldMode == FormFieldMode::AddListBox
+                                                     ? QSizeF(144, 72)
+                                                     : m_formFieldMode == FormFieldMode::AddSignature
+                                                           ? QSizeF(144, 36) : QSizeF(144, 22);
+                const qreal width = qMin(defaultSize.width(), pageSize.width());
+                const qreal height = qMin(defaultSize.height(), pageSize.height());
+                const qreal x = qBound(0.0, m_signatureStart.x(), pageSize.width() - width);
+                const qreal y = qBound(0.0, m_signatureStart.y(), pageSize.height() - height);
+                bounds = QRectF(x, y, width, height);
+            }
             const int page = m_signaturePage;
             m_signatureDrawing = false;
             m_signaturePage = -1;
             m_signaturePreview = QRectF();
             viewport()->update();
-            if (bounds.width() >= 24.0 && bounds.height() >= 18.0) {
+            if (m_formFieldTool && bounds.width() >= 6.0 && bounds.height() >= 6.0) {
+                emit formFieldPlacementRequested(page, bounds);
+            } else if (m_signatureTool && bounds.width() >= 24.0 && bounds.height() >= 18.0) {
                 setSignatureToolActive(false);
                 emit signaturePlacementRequested(page, bounds);
             }
@@ -4438,8 +4964,24 @@ void PageView::startFormEditor(int page, const FormField &field)
     m_activeFormField = field;
     m_formEditorPage = page;
     m_formEditorInitialValue = field.value;
+    m_formEditorInitialValues = field.selectedValues;
 
-    if (field.type == FormField::Type::Text && field.multiline) {
+    if (field.type == FormField::Type::ListBox && field.editableListBox) {
+        m_formListEditor = new QListWidget(viewport());
+        m_formListEditor->setToolTip("Click to select; press Enter to apply, Escape to cancel, "
+                                     "or Delete to clear the selection.");
+        m_formListEditor->setSelectionMode(field.multiSelect
+            ? QAbstractItemView::MultiSelection : QAbstractItemView::SingleSelection);
+        for (int i = 0; i < field.options.size(); ++i) {
+            auto *item = new QListWidgetItem(field.options[i], m_formListEditor);
+            item->setData(Qt::UserRole, field.optionValues.value(i, field.options[i]));
+            item->setSelected(field.selectedValues.contains(item->data(Qt::UserRole).toString()));
+        }
+        m_formListEditor->installEventFilter(this);
+        connect(m_formListEditor, &QListWidget::itemSelectionChanged,
+                this, &PageView::pendingChangesChanged);
+        m_formEditor = m_formListEditor;
+    } else if (field.type == FormField::Type::Text && field.multiline) {
         m_formTextEditor = new QPlainTextEdit(viewport());
         m_formTextEditor->setPlainText(field.value);
         m_formTextEditor->installEventFilter(this);
@@ -4452,8 +4994,10 @@ void PageView::startFormEditor(int page, const FormField &field)
         m_formLineEditor->setEchoMode(field.password ? QLineEdit::Password
                                                      : QLineEdit::Normal);
         m_formLineEditor->installEventFilter(this);
-        connect(m_formLineEditor, &QLineEdit::textChanged,
-                this, &PageView::pendingChangesChanged);
+        connect(m_formLineEditor, &QLineEdit::textChanged, this, [this]() {
+            positionFormEditor();
+            emit pendingChangesChanged();
+        });
         m_formEditor = m_formLineEditor;
     } else {
         m_formChoiceEditor = new QComboBox(viewport());
@@ -4478,20 +5022,44 @@ void PageView::startFormEditor(int page, const FormField &field)
         m_formChoiceEditor->installEventFilter(this);
         connect(m_formChoiceEditor, &QComboBox::currentTextChanged,
                 this, &PageView::pendingChangesChanged);
+        if (field.type == FormField::Type::ComboBox) {
+            connect(m_formChoiceEditor, QOverload<int>::of(&QComboBox::activated),
+                    this, [this](int) { finishFormEditor(true); });
+        }
         if (m_formChoiceEditor->lineEdit())
             m_formChoiceEditor->lineEdit()->installEventFilter(this);
         m_formEditor = m_formChoiceEditor;
     }
 
-    m_formEditor->setStyleSheet(
-        QStringLiteral("QLineEdit, QPlainTextEdit, QComboBox {"
-                       " color: #111; background: rgba(255,255,255,245);"
-                       " border: 2px solid #0066cc; padding: 1px; }"));
+    QString editorStyle = QStringLiteral(
+        "QLineEdit, QPlainTextEdit, QComboBox, QListWidget {"
+        " color: %1; background: %2; border: 2px solid #0066cc; padding: 1px; }")
+        .arg(field.type == FormField::Type::Text ? field.color.name() : QStringLiteral("#111111"),
+             m_formListEditor ? QStringLiteral("#ffffff") : QStringLiteral("rgba(255,255,255,245)"));
+    if (m_formListEditor)
+        editorStyle += QStringLiteral(
+            "QListWidget::item:selected { background: #145da6; color: white; }");
+    m_formEditor->setStyleSheet(editorStyle);
+    if (field.type == FormField::Type::Text) {
+        QFont font = m_formEditor->font();
+        font.setFamily(field.fontFamily);
+        m_formEditor->setFont(font);
+    }
     positionFormEditor();
     m_formEditor->show();
     m_formEditor->setFocus();
+    if (m_formListEditor && field.listTopIndex < m_formListEditor->count())
+        m_formListEditor->scrollToItem(m_formListEditor->item(field.listTopIndex),
+                                       QAbstractItemView::PositionAtTop);
     if (m_formLineEditor)
         m_formLineEditor->selectAll();
+    if (field.type == FormField::Type::ComboBox && m_formChoiceEditor) {
+        QComboBox *choice = m_formChoiceEditor;
+        QTimer::singleShot(0, this, [this, choice]() {
+            if (m_formChoiceEditor == choice)
+                choice->showPopup();
+        });
+    }
     emit pendingChangesChanged();
 }
 
@@ -4506,6 +5074,18 @@ void PageView::positionFormEditor()
         qMax(1, qRound(m_activeFormField.bounds.width() * m_scale)),
         qMax(1, qRound(m_activeFormField.bounds.height() * m_scale)));
     m_formEditor->setGeometry(bounds);
+    if (m_formListEditor) {
+        QFont font(QStringLiteral("Helvetica"));
+        font.setPixelSize(qMax(1, qRound(12 * m_scale)));
+        m_formListEditor->setFont(font);
+    } else if (m_formLineEditor) {
+        const QString text = m_activeFormField.password
+            ? QString(m_formLineEditor->text().size(), QLatin1Char('*'))
+            : m_formLineEditor->text();
+        m_formLineEditor->setFont(formTextFont(m_formLineEditor->font(),
+                                               m_activeFormField.fontSize, m_scale,
+                                               bounds.size(), text));
+    }
 }
 
 void PageView::finishFormEditor(bool commit)
@@ -4517,25 +5097,39 @@ void PageView::finishFormEditor(bool commit)
     const FormField field = m_activeFormField;
     const QString initialValue = m_formEditorInitialValue;
     const QString value = formEditorValue();
+    const QStringList initialValues = m_formEditorInitialValues;
+    const QStringList values = formEditorListValues();
+    const bool listBox = m_formListEditor != nullptr;
 
     QWidget *editor = m_formEditor;
     m_formEditor = nullptr;
     m_formLineEditor = nullptr;
     m_formTextEditor = nullptr;
     m_formChoiceEditor = nullptr;
+    m_formListEditor = nullptr;
     m_formEditorPage = -1;
     m_activeFormField = FormField();
     editor->hide();
     editor->deleteLater();
     setFocus();
     m_formEditorInitialValue.clear();
+    m_formEditorInitialValues.clear();
 
-    if (commit && value != initialValue && m_formFieldValueHandler) {
-        if (!m_formFieldValueHandler(page, field.widgetIndex, value)) {
+    const bool changed = listBox ? values != initialValues : value != initialValue;
+    if (commit && changed && (listBox ? bool(m_listBoxValueHandler)
+                                      : bool(m_formFieldValueHandler))) {
+        const bool succeeded = listBox
+            ? m_listBoxValueHandler(page, field.widgetIndex, values)
+            : m_formFieldValueHandler(page, field.widgetIndex, value);
+        if (!succeeded) {
             FormField retryField = field;
             retryField.value = value;
-            if (page >= 0 && page < m_pageRects.size())
+            retryField.selectedValues = values;
+            if (page >= 0 && page < m_pageRects.size()) {
                 startFormEditor(page, retryField);
+                if (listBox)
+                    m_formEditorInitialValues = initialValues;
+            }
             return;
         }
 
@@ -4543,6 +5137,8 @@ void PageView::finishFormEditor(bool commit)
         overlay.page = page;
         overlay.field = field;
         overlay.field.value = value;
+        if (listBox)
+            overlay.field.selectedValues = values;
         int existing = -1;
         for (int i = 0; i < m_formFieldOverlays.size(); ++i) {
             if (m_formFieldOverlays.at(i).page == page
@@ -4551,13 +5147,30 @@ void PageView::finishFormEditor(bool commit)
                 break;
             }
         }
-        if (existing >= 0)
-            m_formFieldOverlays[existing] = overlay;
-        else
+        if (existing >= 0) {
+            if (listBox)
+                m_formFieldOverlays[existing].field.selectedValues = values;
+            else
+                m_formFieldOverlays[existing].field.value = value;
+        } else {
             m_formFieldOverlays.append(overlay);
+        }
         viewport()->update();
     }
     emit pendingChangesChanged();
+}
+
+QStringList PageView::formEditorListValues() const
+{
+    QStringList values;
+    if (m_formListEditor) {
+        for (int i = 0; i < m_formListEditor->count(); ++i) {
+            const QListWidgetItem *item = m_formListEditor->item(i);
+            if (item->isSelected())
+                values.append(item->data(Qt::UserRole).toString());
+        }
+    }
+    return values;
 }
 
 QString PageView::formEditorValue() const
@@ -4569,6 +5182,8 @@ QString PageView::formEditorValue() const
     if (!m_formChoiceEditor)
         return QString();
 
+    if (!m_formChoiceEditor->isEditable())
+        return m_formChoiceEditor->currentData().toString();
     const int matchingOption = m_formChoiceEditor->findText(
         m_formChoiceEditor->currentText());
     if (m_formChoiceEditor->isEditable() && matchingOption < 0)
@@ -4600,6 +5215,10 @@ bool PageView::eventFilter(QObject *watched, QEvent *event)
             auto *key = static_cast<QKeyEvent *>(event);
             if (key->key() == Qt::Key_Escape) {
                 finishFormEditor(false);
+                return true;
+            }
+            if (m_formListEditor && key->key() == Qt::Key_Delete) {
+                m_formListEditor->clearSelection();
                 return true;
             }
             const bool enter = key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter;

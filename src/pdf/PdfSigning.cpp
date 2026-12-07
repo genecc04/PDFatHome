@@ -657,15 +657,20 @@ QVector<PdfEditor::DigitalSignatureInfo> PdfEditor::digitalSignatures()
 }
 
 bool PdfEditor::signAs(const QString &path, int pageIndex, const QRectF &bounds,
-                       const QString &pfxPath, const QString &pfxPassword)
+                       const QString &pfxPath, const QString &pfxPassword,
+                       int widgetIndex, const QString &expectedFieldName)
 {
     m_error.clear();
     if (!m_doc) {
         m_error = "No document is open.";
         return false;
     }
-    if (pageIndex < 0 || !bounds.isValid() || bounds.width() < 24.0
-        || bounds.height() < 18.0) {
+    if (m_hasDigitalSignatures) {
+        m_error = "Editing an already signed document is not supported.";
+        return false;
+    }
+    if (pageIndex < 0 || !bounds.isValid()
+        || (widgetIndex < 0 && (bounds.width() < 24.0 || bounds.height() < 18.0))) {
         m_error = "Choose a larger signature area on the page.";
         return false;
     }
@@ -683,6 +688,7 @@ bool PdfEditor::signAs(const QString &path, int pageIndex, const QRectF &bounds,
     const QByteArray fieldName =
         ("PDFHomeSignature_" + QUuid::createUuid().toString(QUuid::WithoutBraces))
             .toUtf8();
+    const QByteArray expectedName = expectedFieldName.toUtf8();
     pdf_page *page = nullptr;
     pdf_annot *widget = nullptr;
     int succeeded = 0;
@@ -695,18 +701,74 @@ bool PdfEditor::signAs(const QString &path, int pageIndex, const QRectF &bounds,
     fz_try(m_ctx)
     {
         page = pdf_load_page(m_ctx, m_doc, pageIndex);
-        widget = pdf_create_signature_widget(
-            m_ctx, page, const_cast<char *>(fieldName.constData()));
-        if (!widget)
-            fz_throw(m_ctx, FZ_ERROR_GENERIC,
-                     "Could not create the PDF signature field");
-
-        const fz_rect rect = {
-            float(bounds.left()), float(bounds.top()),
-            float(bounds.right()), float(bounds.bottom())
-        };
-        pdf_set_annot_rect(m_ctx, widget, rect);
-        pdf_update_annot(m_ctx, widget);
+        if (widgetIndex >= 0) {
+            if (pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc), "Root/AcroForm/XFA"))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Signing XFA fields is not supported");
+            if (pdf_array_len(m_ctx, pdf_dict_getp(m_ctx, pdf_trailer(m_ctx, m_doc),
+                                                   "Root/AcroForm/CO")) > 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "Signing calculated forms is not supported");
+            int index = 0;
+            for (pdf_annot *candidate = pdf_first_widget(m_ctx, page); candidate;
+                 candidate = pdf_next_widget(m_ctx, candidate), ++index) {
+                if (index == widgetIndex) {
+                    widget = pdf_keep_widget(m_ctx, candidate);
+                    break;
+                }
+            }
+            if (!widget)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "The selected signature field was not found");
+            pdf_obj *object = pdf_annot_obj(m_ctx, widget);
+            pdf_obj *value = pdf_dict_get_inheritable(m_ctx, object, PDF_NAME(V));
+            if (pdf_widget_type(m_ctx, widget) != PDF_WIDGET_TYPE_SIGNATURE
+                || (value && !pdf_is_null(m_ctx, value))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Parent))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Kids))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(A))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(AA))
+                || pdf_dict_get(m_ctx, object, PDF_NAME(Lock))
+                || expectedName.isEmpty()
+                || std::strcmp(pdf_dict_get_text_string(m_ctx, object, PDF_NAME(T)),
+                               expectedName.constData()) != 0)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "The selected unsigned signature field changed or is unsupported");
+            if (pdf_widget_is_readonly(m_ctx, widget)
+                || (pdf_annot_flags(m_ctx, widget) & PDF_ANNOT_IS_LOCKED))
+                fz_throw(m_ctx, FZ_ERROR_GENERIC, "This signature field is locked or read-only");
+            pdf_obj *stampObject = pdf_dict_gets(m_ctx, object, "PDFatHomeVisualStamp");
+            if (!stampObject && pdf_to_bool(
+                    m_ctx, pdf_dict_gets(m_ctx, object, "PDFatHomeVisualSignature")))
+                fz_throw(m_ctx, FZ_ERROR_FORMAT, "The visual signature annotation is missing");
+            if (stampObject) {
+                pdf_annot *stamp = pdf_first_annot(m_ctx, page);
+                while (stamp && pdf_objcmp(m_ctx, pdf_annot_obj(m_ctx, stamp), stampObject))
+                    stamp = pdf_next_annot(m_ctx, stamp);
+                if (!stamp || pdf_annot_type(m_ctx, stamp) != PDF_ANNOT_STAMP
+                    || pdf_objcmp(m_ctx, pdf_dict_gets(
+                                      m_ctx, pdf_annot_obj(m_ctx, stamp),
+                                      "PDFatHomeSignatureOwner"), object) != 0
+                    || (pdf_annot_flags(m_ctx, stamp) & PDF_ANNOT_IS_LOCKED))
+                    fz_throw(m_ctx, FZ_ERROR_FORMAT, "The visual signature annotation is missing");
+                pdf_delete_annot(m_ctx, page, stamp);
+                pdf_set_annot_flags(m_ctx, widget,
+                                    pdf_to_int(m_ctx, pdf_dict_gets(
+                                        m_ctx, object, "PDFatHomeOriginalFlags")));
+            }
+            pdf_dict_dels(m_ctx, object, "PDFatHomeVisualSignature");
+            pdf_dict_dels(m_ctx, object, "PDFatHomeSignatureImage");
+            pdf_dict_dels(m_ctx, object, "PDFatHomeVisualStamp");
+            pdf_dict_dels(m_ctx, object, "PDFatHomeOriginalFlags");
+        } else {
+            widget = pdf_create_signature_widget(
+                m_ctx, page, const_cast<char *>(fieldName.constData()));
+            if (!widget)
+                fz_throw(m_ctx, FZ_ERROR_GENERIC,
+                         "Could not create the PDF signature field");
+            const fz_rect rect = {
+                float(bounds.left()), float(bounds.top()),
+                float(bounds.right()), float(bounds.bottom())
+            };
+            pdf_set_annot_rect(m_ctx, widget, rect);
+            pdf_update_annot(m_ctx, widget);
+        }
         pdf_sign_signature(m_ctx, widget, signer,
                            PDF_SIGNATURE_SHOW_LABELS
                                | PDF_SIGNATURE_SHOW_DN
@@ -714,6 +776,8 @@ bool PdfEditor::signAs(const QString &path, int pageIndex, const QRectF &bounds,
                                | PDF_SIGNATURE_SHOW_TEXT_NAME
                                | PDF_SIGNATURE_SHOW_LOGO,
                            nullptr, nullptr, nullptr);
+        if (!pdf_widget_is_signed(m_ctx, widget))
+            fz_throw(m_ctx, FZ_ERROR_GENERIC, "The signature field was not signed");
 
         stage = "writing the signed PDF";
         pdf_write_options options = pdf_default_write_options;
