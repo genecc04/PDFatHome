@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets PrintSupport)
 find_package(unofficial-libmupdf CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
@@ -20,6 +20,7 @@ add_executable(PdfApp WIN32
     src/app/MainWindow.h
     src/app/MainWindowDocument.cpp
     src/app/MainWindowEditing.cpp
+    src/app/MainWindowPrinting.cpp
     src/app/MainWindowReconstruction.cpp
     src/app/MainWindowUi.cpp
     src/core/DocumentSource.h
@@ -75,6 +76,7 @@ target_compile_definitions(PdfApp PRIVATE APP_VERSION="${PROJECT_VERSION}")
 
 target_link_libraries(PdfApp PRIVATE
     Qt6::Widgets
+    Qt6::PrintSupport
     unofficial::libmupdf::libmupdf
     OpenSSL::Crypto
     PdfReconstruction

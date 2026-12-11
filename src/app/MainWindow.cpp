@@ -143,9 +143,21 @@ void MainWindow::updateActions()
         statusBar()->showMessage("The document changed. Select the signature field again.", 8000);
     }
     const bool signedDocument = m_editor && m_editor->hasDigitalSignatures();
+    const bool pageNavigationAvailable =
+        m_pageTotal > 0 && !m_documentLoadPending && !m_documentOperationPending;
     const bool editable = (m_editor != nullptr) && !m_viewOnly && !m_documentLoadPending
                           && !m_documentOperationPending && !signedDocument;
+    const int currentPage = m_view->currentPage();
 
+    m_previousPageAction->setEnabled(pageNavigationAvailable && currentPage > 0);
+    m_nextPageAction->setEnabled(
+        pageNavigationAvailable && currentPage >= 0 && currentPage < m_pageTotal - 1);
+    m_zoomOutAction->setEnabled(pageNavigationAvailable);
+    m_zoomInAction->setEnabled(pageNavigationAvailable);
+    m_fitWidthAction->setEnabled(pageNavigationAvailable);
+    m_fitPageAction->setEnabled(pageNavigationAvailable);
+    m_printAction->setEnabled(m_editor != nullptr && !m_documentLoadPending
+                              && !m_documentOperationPending);
     m_saveAction->setEnabled(editable && isDocumentModified());
     m_saveAsAction->setEnabled(editable);
     m_optimizeAction->setEnabled(editable);

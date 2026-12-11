@@ -93,6 +93,7 @@ private:
                             const std::shared_ptr<DocumentLoadResult> &result, int page);
     bool save();
     bool saveAs();
+    void printDocument();
     void optimizePdf();
     void applyRedactions();
     void signDocument(int page, const QRectF &bounds, int widgetIndex = -1,
@@ -208,6 +209,13 @@ private:
 
     QAction *m_saveAction = nullptr;
     QAction *m_saveAsAction = nullptr;
+    QAction *m_printAction = nullptr;
+    QAction *m_previousPageAction = nullptr;
+    QAction *m_nextPageAction = nullptr;
+    QAction *m_zoomOutAction = nullptr;
+    QAction *m_zoomInAction = nullptr;
+    QAction *m_fitWidthAction = nullptr;
+    QAction *m_fitPageAction = nullptr;
     QAction *m_optimizeAction = nullptr;
     QAction *m_redactAction = nullptr;
     QAction *m_signAction = nullptr;

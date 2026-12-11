@@ -75,7 +75,8 @@ try {
         }
     }
 
-    foreach ($requiredDll in @("Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll")) {
+    foreach ($requiredDll in @("Qt6Core.dll", "Qt6Gui.dll", "Qt6Widgets.dll",
+                               "Qt6PrintSupport.dll")) {
         if (-not (Test-Path (Join-Path $stagePath $requiredDll) -PathType Leaf)) {
             throw "The deployed Qt runtime is incomplete; '$requiredDll' was not found."
         }

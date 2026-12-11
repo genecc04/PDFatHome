@@ -11,7 +11,8 @@ web links embedded in a PDF in your default browser after you confirm.
 ## Features
 
 **Reading**
-- Open PDFs, including password-protected files; navigate pages, zoom, search, and browse bookmarks
+- Open PDFs, including password-protected files; navigate pages, zoom, search, browse bookmarks,
+  and print
 - Select and copy text; customize panels and window layout
 
 **Page editing**
@@ -74,6 +75,7 @@ diagnostic log stored in your user profile are not part of the installation. See
 | Action | Shortcut |
 |---|---|
 | Open / Save / Save As | Ctrl+O / Ctrl+S / Ctrl+Shift+S |
+| Print | Ctrl+P |
 | Undo / Redo | Ctrl+Z / Ctrl+Y |
 | Find | Ctrl+F |
 | Next / previous search match | F3 / Shift+F3 |

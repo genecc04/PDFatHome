@@ -225,6 +225,9 @@ jobs:
           # windeployqt copies the Qt DLLs and plugins the exe needs next to it.
           & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --no-translations --compiler-runtime "$dist\$env:APP_EXE"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$dist\Qt6PrintSupport.dll")) {
+            throw "The deployed Qt runtime is missing Qt6PrintSupport.dll."
+          }
 
           # The app does not use Qt Network/Pdf; drop them if windeployqt pulled them in.
           foreach ($unused in @("Qt6Network.dll", "Qt6Pdf.dll", "generic\qtuiotouchplugin.dll",

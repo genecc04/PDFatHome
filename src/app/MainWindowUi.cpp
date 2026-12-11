@@ -34,6 +34,7 @@
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QListWidget>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -130,6 +131,37 @@ QToolBar *makeToolbar(QMainWindow *window, const QString &title,
             "QToolButton:checked { border: 2px solid palette(highlight); border-radius: 4px; }"));
     }
     return toolbar;
+}
+
+void setDisabledIconColor(QToolBar *toolbar, const QColor &color)
+{
+    const qreal devicePixelRatio = qApp->devicePixelRatio();
+    for (QAction *action : toolbar->actions()) {
+        QIcon icon = action->icon();
+        if (icon.isNull())
+            continue;
+
+        const QPixmap source = icon.pixmap(toolbar->iconSize(), devicePixelRatio,
+                                           QIcon::Normal, QIcon::Off);
+        if (source.isNull())
+            continue;
+
+        QImage image = source.toImage().convertToFormat(QImage::Format_ARGB32);
+        for (int y = 0; y < image.height(); ++y) {
+            auto *pixels = reinterpret_cast<QRgb *>(image.scanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                const int alpha = qAlpha(pixels[x]);
+                if (alpha > 0)
+                    pixels[x] = qRgba(color.red(), color.green(), color.blue(), alpha);
+            }
+        }
+
+        QPixmap disabled = QPixmap::fromImage(image);
+        disabled.setDevicePixelRatio(devicePixelRatio);
+        icon.addPixmap(disabled, QIcon::Disabled, QIcon::Off);
+        icon.addPixmap(disabled, QIcon::Disabled, QIcon::On);
+        action->setIcon(icon);
+    }
 }
 }
 
@@ -528,7 +560,12 @@ void MainWindow::setupMenus()
 
     fileMenu->addSeparator();
 
+    m_printAction = fileMenu->addAction(QIcon(":/icons/print.png"), "&Print...");
+    m_printAction->setShortcut(QKeySequence::Print);
+    connect(m_printAction, &QAction::triggered, this, &MainWindow::printDocument);
+
     m_saveAction = fileMenu->addAction("&Save");
+    m_saveAction->setIcon(QIcon(":/icons/save.png"));
     m_saveAction->setShortcut(QKeySequence::Save);
     connect(m_saveAction, &QAction::triggered, this, &MainWindow::save);
 
@@ -724,25 +761,31 @@ void MainWindow::setupToolbar()
 {
     QToolBar *toolbar = makeToolbar(this, "Navigation", "navigationToolbar");
 
+    toolbar->addAction(m_saveAction);
+    m_saveAction->setToolTip("Save");
+    toolbar->addAction(m_printAction);
+    m_printAction->setToolTip("Print");
+    toolbar->addSeparator();
+
     // Page navigation
-    QAction *prevAction = toolbar->addAction("< Prev");
-    QAction *nextAction = toolbar->addAction("Next >");
-    prevAction->setIcon(QIcon(":/icons/previous.png"));
-    prevAction->setToolTip("Previous page");
-    nextAction->setIcon(QIcon(":/icons/next.png"));
-    nextAction->setToolTip("Next page");
+    m_previousPageAction = toolbar->addAction("< Prev");
+    m_nextPageAction = toolbar->addAction("Next >");
+    m_previousPageAction->setIcon(QIcon(":/icons/previous.png"));
+    m_previousPageAction->setToolTip("Previous page");
+    m_nextPageAction->setIcon(QIcon(":/icons/next.png"));
+    m_nextPageAction->setToolTip("Next page");
 
     toolbar->addSeparator();
 
     // Zoom
-    QAction *zoomOutAction = toolbar->addAction("Zoom -");
-    QAction *zoomInAction = toolbar->addAction("Zoom +");
-    QAction *fitWidthAction = toolbar->addAction("Fit width");
-    QAction *fitPageAction = toolbar->addAction("Fit page");
-    zoomOutAction->setIcon(QIcon(":/icons/zoomout.png"));
-    zoomInAction->setIcon(QIcon(":/icons/zoomin.png"));
-    fitWidthAction->setIcon(QIcon(":/icons/fitwidth.png"));
-    fitPageAction->setIcon(QIcon(":/icons/fitpage.png"));
+    m_zoomOutAction = toolbar->addAction("Zoom -");
+    m_zoomInAction = toolbar->addAction("Zoom +");
+    m_fitWidthAction = toolbar->addAction("Fit width");
+    m_fitPageAction = toolbar->addAction("Fit page");
+    m_zoomOutAction->setIcon(QIcon(":/icons/zoomout.png"));
+    m_zoomInAction->setIcon(QIcon(":/icons/zoomin.png"));
+    m_fitWidthAction->setIcon(QIcon(":/icons/fitwidth.png"));
+    m_fitPageAction->setIcon(QIcon(":/icons/fitpage.png"));
 
     toolbar->addSeparator();
 
@@ -761,32 +804,35 @@ void MainWindow::setupToolbar()
     connect(m_deletePageAction, &QAction::triggered, this, &MainWindow::deleteSelectedPages);
 
     // Wiring
-    connect(prevAction, &QAction::triggered, this, [this]() {
+    connect(m_previousPageAction, &QAction::triggered, this, [this]() {
         goToPage(m_view->currentPage() - 1);
     });
-    connect(nextAction, &QAction::triggered, this, [this]() {
+    connect(m_nextPageAction, &QAction::triggered, this, [this]() {
         goToPage(m_view->currentPage() + 1);
     });
     connect(m_view, &PageView::currentPageChanged, this, [this](int page) {
         m_pageCountLabel->setText(
             QStringLiteral("Page %1 of %2").arg(page + 1).arg(m_pageTotal));
+        updateActions();
     });
-    connect(zoomInAction, &QAction::triggered, this, [this]() {
+    connect(m_zoomInAction, &QAction::triggered, this, [this]() {
         m_view->setZoomFactor(m_view->zoomFactor() * 1.25);
         showZoomPopup();
     });
-    connect(zoomOutAction, &QAction::triggered, this, [this]() {
+    connect(m_zoomOutAction, &QAction::triggered, this, [this]() {
         m_view->setZoomFactor(m_view->zoomFactor() / 1.25);
         showZoomPopup();
     });
-    connect(fitWidthAction, &QAction::triggered, this, [this]() {
+    connect(m_fitWidthAction, &QAction::triggered, this, [this]() {
         m_view->setZoomMode(PageView::ZoomMode::FitToWidth);
         showZoomPopup();
     });
-    connect(fitPageAction, &QAction::triggered, this, [this]() {
+    connect(m_fitPageAction, &QAction::triggered, this, [this]() {
         m_view->setZoomMode(PageView::ZoomMode::FitInView);
         showZoomPopup();
     });
+
+    setDisabledIconColor(toolbar, QColor("#494949"));
 }
 
 void MainWindow::setupImageActions()
@@ -881,6 +927,8 @@ void MainWindow::setupToolsToolbar()
 
     m_signAction->setToolTip(
         "Sign a separate PDF copy using a certificate and private key.");
+
+    setDisabledIconColor(toolbar, QColor("#494949"));
 }
 
 void MainWindow::setupToolsPane()
